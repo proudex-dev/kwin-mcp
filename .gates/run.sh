@@ -19,12 +19,14 @@ bad() { printf 'GATE FAILED: %s\n' "$1" >&2; failed="$failed
   - $1"; }
 has() { command -v "$1" >/dev/null 2>&1; }
 need() { has "$1" || { bad "$1 not found ($2)"; return 1; }; }
-touched() { [ "$mode" = all ] || tr '\0' '\n' <"$tmp/list" | grep -Eq "$1"; }
+touched() { [ "$mode" = all ] || tr '\0' '\n' <"$tmp/touched" | grep -Eq "$1"; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 if [ "$mode" = staged ]; then
     git diff --cached --name-only --diff-filter=ACMR -z >"$tmp/list"
+    # Language gate trigger: every staged path, including deletions and old rename paths.
+    git diff --cached --name-only --no-renames -z >"$tmp/touched"
     mkdir "$tmp/tree"
     git checkout-index --stdin -z --prefix="$tmp/tree/" <"$tmp/list"
     base="$tmp/tree"
@@ -64,7 +66,14 @@ python_gate() {
     fi
     uv export --frozen --no-hashes --no-emit-project -q -o "$tmp/requirements.txt" || bad "uv export"
     uvx pip-audit --progress-spinner off -r "$tmp/requirements.txt" || bad "pip-audit"
-    uv run --frozen -q --with pip-licenses pip-licenses --partial-match --allow-only "$PY_LICENSES" >/dev/null ||
+    # .gates/licenses-ignore (optional, kept on reinstall): first-party packages without an
+    # open-source license (company-internal code), one name per line, "#" starts a comment.
+    ignore=""
+    [ -f "$gates/licenses-ignore" ] && ignore=$(sed 's/#.*//' "$gates/licenses-ignore" | tr -s ' \t\n' ' ')
+    # Unquoted on purpose: one argument per listed package.
+    # shellcheck disable=SC2086
+    uv run --frozen -q --with pip-licenses pip-licenses --partial-match --allow-only "$PY_LICENSES" \
+        ${ignore:+--ignore-packages $ignore} >/dev/null ||
         bad "Python dependency licenses (must allow commercial use)"
     if [ -d tests ] || [ -d test ]; then
         # .gates/pytest-args (optional, kept on reinstall) narrows the run, e.g. "tests/unit"
