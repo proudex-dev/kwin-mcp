@@ -609,7 +609,7 @@ class OwnedProcessRegistry:
         A leader that exits on its own (a browser launch that hands its URL to
         the running instance, an app the agent closed) stays a zombie child
         until something polls it; in a long-lived session nothing may, so the
-        zombies pile up (ryder4proudex/workstation-mcp#3). Reaping is safe once
+        zombies pile up (proudex-dev/workstation-mcp#3). Reaping is safe once
         the group has no live member: no killpg is needed for it any more, and
         an empty group can never gain a member again. A leader whose group
         still has live members stays registered (and a zombie), so
