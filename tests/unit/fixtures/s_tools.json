@@ -389,11 +389,20 @@
      "required": false,
      "default": null,
      "description": "Same selector as the window mutators, used as a filter; null = every window."
+    },
+    {
+     "name": "snapshot",
+     "required": false,
+     "default": false,
+     "description": "Include current desktop and active window from the same KWin read."
     }
    ],
    "output": [
     "filter",
-    "windows"
+    "windows",
+    "current_desktop_id",
+    "desktop_ids",
+    "active_window_id"
    ]
   },
   {

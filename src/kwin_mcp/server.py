@@ -945,9 +945,13 @@ def window_list(
             "every window."
         ),
     ] = None,
+    snapshot: Annotated[
+        bool,
+        Field(description="Include current desktop and active window from the same KWin read."),
+    ] = False,
 ) -> WindowList:
     """List KWin windows (incl. dialogs/popups/shell) with id, kind, frame/client rects, capabilities and desktops. filter fields are AND-ed."""  # noqa: E501
-    return engine.window_list(filter=filter)
+    return engine.window_list(filter=filter, snapshot=snapshot)
 
 
 @_tool(title="List virtual desktops", annotations=_RO, gate=require_session)
