@@ -308,7 +308,7 @@ def test_unknown_key_check_runs_before_resolvers(
 _NULL_CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
     ("pointer_move", {"target": {"x": 1, "y": 2}}, {"capture": None}),
     ("element_query", {}, {"wait": None}),
-    ("window_list", {}, {"filter": None}),
+    ("window_list", {}, {"filter": None, "snapshot": False}),
     ("app_launch", {"command": "true"}, {"env": None}),
     ("screen_capture", {}, {"region": None, "max_edge": None}),
     ("pointer_click", {"target": {"x": 1, "y": 2}}, {"modifiers": None, "capture": None}),

@@ -1594,9 +1594,25 @@ class AutomationEngine:
 
     # ── Windows and desktops ──────────────────────────────────────────────
 
-    def window_list(self, filter: WindowSelector | None = None) -> WindowList:  # noqa: A002
+    def window_list(
+        self,
+        filter: WindowSelector | None = None,  # noqa: A002
+        snapshot: bool = False,
+    ) -> WindowList:
         """List KWin windows (every kind) with id, kind, rects, capabilities and desktops."""
         self._require_session()
+        if snapshot:
+            resp = self._run_kwin_query({"op": "window_snapshot"})
+            if not resp["ok"]:
+                raise RuntimeError(f"Window snapshot unavailable: {resp['error']}")
+            view = resp["result"]
+            return WindowList(
+                filter=filter,
+                windows=select_windows([window_from_kwin(raw) for raw in view["windows"]], filter),
+                current_desktop_id=view["current"],
+                desktop_ids=view["desktops"],
+                active_window_id=view["active"],
+            )
         return WindowList(filter=filter, windows=select_windows(self._windows(), filter))
 
     def desktop_list(self) -> DesktopList:

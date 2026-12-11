@@ -49,6 +49,7 @@ def _window(frame: list[int] = BEFORE_FRAME, desktops: list[str] | None = None) 
         closeable=True,
         desktops=[D1] if desktops is None else desktops,
         on_all_desktops=False,
+        pid=100,
     )
 
 

@@ -97,8 +97,9 @@ class KWinWindow(TypedDict):
 # mapper) can pick the fields they need without positional parsing.
 # {sink} and {path} are substituted per call: the sink name embeds the pid so a
 # query inside the AT-SPI subprocess cannot collide with a concurrent one.
-_SCRIPT_TEMPLATE = """
+_WINDOW_RECORDS = """
 var out = [];
+var active = workspace.activeWindow;
 var windows = workspace.windowList();
 for (var i = 0; i < windows.length; i++) {
     var w = windows[i];
@@ -116,7 +117,7 @@ for (var i = 0; i < windows.length; i++) {
         popup: w.popupWindow,
         managed: w.managed, deleted: w.deleted,
         desktop: w.desktopWindow, dock: w.dock, notification: w.notification,
-        active: w === workspace.activeWindow,
+        active: w === active,
         closeable: w.closeable, moveable: w.moveable, resizeable: w.resizeable,
         desktops: desktopIds, onAllDesktops: w.onAllDesktops,
         transient: w.transient,
@@ -127,8 +128,28 @@ for (var i = 0; i < windows.length; i++) {
         buffer: [b.x, b.y, b.width, b.height]
     });
 }
+"""
+_SCRIPT_TEMPLATE = (
+    _WINDOW_RECORDS
+    + """
 callDBus("{sink}", "{path}", "{sink}", "Report", JSON.stringify(out));
 """
+)
+_WINDOW_SNAPSHOT = (
+    _WINDOW_RECORDS
+    + """
+var current = workspace.currentDesktop;
+var desktops = [];
+var list = workspace.desktops;
+for (var i = 0; i < list.length; i++) {
+    desktops.push(String(list[i].id));
+}
+callDBus("{sink}", "{path}", "{sink}", "Report", JSON.stringify({
+    current: current ? String(current.id) : null, desktops: desktops, windows: out,
+    active: active ? String(active.internalId) : null
+}));
+"""
+)
 
 # Activation must go through KWin too: AT-SPI's grab_focus does not raise or
 # activate windows on Wayland. The window is addressed by exact id only (the
@@ -595,6 +616,8 @@ def window_from_kwin(window: KWinWindow) -> Window:
         closeable=window["closeable"],
         desktops=list(window["desktops"]),
         on_all_desktops=window["onAllDesktops"],
+        pid=window["pid"],
+        transient_for=window["transientFor"],
     )
 
 
@@ -606,6 +629,18 @@ def windows(timeout: float = 5.0) -> list[KWinWindow]:
     subprocess needs no models; the engine converts them with ``window_from_kwin``.
     """
     return [w for w in collect_windows(timeout) if not w["deleted"]]
+
+
+def window_snapshot() -> dict[str, object]:
+    """Read the current desktop, active id and windows in a single KWin script."""
+    payload = json.loads(run_kwin_script(_WINDOW_SNAPSHOT))
+    if not isinstance(payload, dict) or not isinstance(payload.get("windows"), list):
+        raise ValueError("Invalid window snapshot")
+    records = _parse_windows(json.dumps(payload["windows"]))
+    if len(records) != len(payload["windows"]):
+        raise ValueError("Incomplete window snapshot")
+    payload["windows"] = [record for record in records if not record["deleted"]]
+    return payload
 
 
 _EMPTY_KIND = (
@@ -880,6 +915,8 @@ def _dispatch(request: Mapping[str, object]) -> object:
     window_id = str(request.get("window_id", ""))
     if op == "windows":
         return windows()
+    if op == "window_snapshot":
+        return window_snapshot()
     if op == "activate":
         return activate(window_id)
     if op == "set_geometry":

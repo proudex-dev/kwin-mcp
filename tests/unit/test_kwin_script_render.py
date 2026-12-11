@@ -164,6 +164,35 @@ def test_records_missing_a_field_are_skipped() -> None:
     ]
 
 
+def test_window_snapshot_reads_desktop_active_and_transient_in_one_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+
+    def report(script: str) -> str:
+        calls.append(script)
+        return json.dumps(
+            {
+                "current": "d5",
+                "desktops": ["d1", "d5"],
+                "active": "{child}",
+                "windows": [
+                    _record("{child}", dialog=True, active=True, pid=456, transientFor="{parent}"),
+                ],
+            }
+        )
+
+    monkeypatch.setattr(geometry, "run_kwin_script", report)
+    view = geometry.window_snapshot()
+    assert len(calls) == 1 and all(
+        field in calls[0] for field in ("currentDesktop", "activeWindow", "windowList")
+    )
+    assert view["current"] == "d5" and view["active"] == "{child}"
+    assert isinstance(view["windows"], list)
+    child = geometry.window_from_kwin(view["windows"][0])
+    assert child.pid == 456 and child.transient_for == "{parent}"
+
+
 @pytest.mark.qa("QA-WIN-009")
 def test_kwin_query_timeout_is_tool_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Each KWin script waits 5 s for its reply; the subprocess that runs it is

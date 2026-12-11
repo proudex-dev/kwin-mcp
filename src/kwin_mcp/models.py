@@ -600,6 +600,8 @@ class Window(BaseModel):
     closeable: bool
     desktops: list[str]
     on_all_desktops: bool
+    pid: int | None = None
+    transient_for: str | None = None
 
     def render(self) -> str:
         marker = " [active]" if self.active else ""
@@ -626,6 +628,9 @@ class WindowList(BaseModel):
 
     filter: WindowSelector | None = None
     windows: list[Window] = Field(default_factory=list)
+    current_desktop_id: str | None = None
+    desktop_ids: list[str] | None = None
+    active_window_id: str | None = None
 
     def render(self) -> str:
         selector = self.filter

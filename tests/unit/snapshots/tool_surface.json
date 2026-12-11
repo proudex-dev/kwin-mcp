@@ -1859,6 +1859,11 @@
       }
      },
      "type": "object"
+    },
+    "snapshot": {
+     "default": false,
+     "description": "Include current desktop and active window from the same KWin read.",
+     "type": "boolean"
     }
    },
    "type": "object",
@@ -1999,6 +2004,28 @@
        },
        "on_all_desktops": {
         "type": "boolean"
+       },
+       "pid": {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
+       },
+       "transient_for": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
        }
       },
       "required": [
@@ -2018,6 +2045,42 @@
       "type": "object"
      },
      "type": "array"
+    },
+    "current_desktop_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "desktop_ids": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "active_window_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
    "type": "object",
@@ -2271,6 +2334,28 @@
         },
         "on_all_desktops": {
          "type": "boolean"
+        },
+        "pid": {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null
+        },
+        "transient_for": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null
         }
        },
        "required": [
@@ -2698,6 +2783,28 @@
         },
         "on_all_desktops": {
          "type": "boolean"
+        },
+        "pid": {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null
+        },
+        "transient_for": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "default": null
         }
        },
        "required": [
