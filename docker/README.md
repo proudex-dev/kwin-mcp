@@ -185,8 +185,8 @@ For each click-option case, including the held click, the input-option matrix ch
 | `test_dbus_call.py` | `dbus_call` arguments as received by a test D-Bus service, `{reply, signature}`. |
 | `test_wayland_list.py` | `wayland_list`: raw-line substring filter (case-sensitive), parsed globals, missing `wayland-info` hint. |
 | `test_terminal_unicode_paste.py` | `keyboard_type(method="unicode")` in Konsole running `cat`: byte-for-byte delivery through Ctrl+Shift+V (`route` `paste:ctrl+shift+v`), and a failed call leaves the next Return unaltered (#53). |
-| `test_unicode_clipboard_lifecycle.py` | Unicode clipboard paste: byte-for-byte restoration of every prior MIME type, empty prior selections, the secret hint, a concurrent user copy that must survive, a stalled prior owner, a single restore owner, survival across a live-session disconnect. |
-| `test_clipboard_helper_protocol.py` | The private `kwin_mcp.clipboard` helper driven directly against a test-owned KWin over data-control: READY timeout, framing errors, and restoring the prior selection. |
+| `test_unicode_clipboard_lifecycle.py` | Unicode clipboard paste: release of the temporary source, empty and nonempty initial selections, the secret hint, and survival of a concurrent copy. |
+| `test_clipboard_helper_protocol.py` | Private clipboard helper against a test-owned KWin: framing errors, source release, and parent-side timeouts. |
 | `test_spectacle_composition.py` | Spectacle fallback decisions for synthetic KWin topologies (#67): refused layouts before Spectacle starts on affected versions; controls that still capture. |
 | `test_virtual_session_smoke.py` | The virtual-session smoke run, including the exact-virtual ScreenShot2 success probe `test_screen_capture_exact_virtual_backend` (automatically enabled on KWin 6.8 and later; legacy opt-in on KWin 6.3 and 6.7) and provider-unavailable errors. |
 | `test_session_accessibility_switch.py` | The `org.a11y.Status.IsEnabled` switch: on in virtual sessions; reported, left off by default, enabled by `enable_accessibility=true`, and restored at `session_stop` and on a server exit, including one that lands while a tool runs. |

@@ -31,7 +31,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from kwin_mcp import progress
 
 # Protocol constants only; importing the helper module loads no C library.
-from kwin_mcp.clipboard import MAX_COPY_BYTES, READY_BUDGET_S, RESTORE_ROUNDTRIP_S
+from kwin_mcp.clipboard import MAX_COPY_BYTES, READY_BUDGET_S, RELEASE_ROUNDTRIP_S
 from kwin_mcp.models import HeldInput, TypeRoute, count
 
 if TYPE_CHECKING:
@@ -1101,13 +1101,13 @@ class EISClient:
 # interpreter startup and pipe latency, so a slow but successful step is never
 # misreported. READY also covers writing the COPY request. The transfer bound
 # is how long the focused app gets to request the text after the paste chord
-# before the call reports failure; the prior selection is restored either way.
+# before the call reports failure; cleanup releases the temporary source either way.
 _CLIPBOARD_MARGIN = 2.0
 _CLIPBOARD_READY_TIMEOUT = READY_BUDGET_S + _CLIPBOARD_MARGIN
 _CLIPBOARD_ARM_TIMEOUT = 2.0
 _CLIPBOARD_TRANSFER_TIMEOUT = 4.0
-_CLIPBOARD_RESTORE_TIMEOUT = RESTORE_ROUNDTRIP_S + _CLIPBOARD_MARGIN
-_CLIPBOARD_EVENTS = frozenset({"READY", "ARMED", "TRANSFERRED", "CANCELLED", "RESTORED", "ERR"})
+_CLIPBOARD_RELEASE_TIMEOUT = RELEASE_ROUNDTRIP_S + _CLIPBOARD_MARGIN
+_CLIPBOARD_EVENTS = frozenset({"READY", "ARMED", "TRANSFERRED", "CANCELLED", "RELEASED", "ERR"})
 
 # Paste chord selection. GUI toolkits paste on Ctrl+V and ignore it otherwise,
 # but a terminal that does not bind the sent chord forwards it to the pty as ^V
@@ -1163,10 +1163,8 @@ def paste_chord(resource_class: str | None) -> str | None:
 class _ClipboardHelper:
     """Line-protocol driver for one transient clipboard helper process.
 
-    The helper takes the selection with the text, reports transfers, and puts
-    the snapshotted prior selection back on RESTORE. It is never signalled:
-    once it serves a restored selection, killing it would drop the user's
-    previous clipboard, so teardown only restores and closes stdin.
+    The helper takes the selection with the text, reports transfers, and
+    releases only its own source on RELEASE or stdin EOF.
     """
 
     def __init__(self, env: dict[str, str]) -> None:
@@ -1180,11 +1178,9 @@ class _ClipboardHelper:
         )
         self._buffer = b""
         self._eof = False
-        # True between READY and RESTORED/CANCELLED/exit: the text is the
-        # current selection and the prior one only lives in the helper.
+        # True between READY and RELEASED/CANCELLED/exit.
         self._owns_text = False
-        # Set by RESTORED (prior selection back) or CANCELLED (a newer copy
-        # replaced ours): the only outcomes that leave the clipboard correct.
+        # RELEASED and CANCELLED confirm the temporary source is gone.
         self._settled = False
         if self._proc.stdin is not None:
             # Writes go through send(), bounded by the caller's deadline.
@@ -1227,7 +1223,7 @@ class _ClipboardHelper:
                 continue
             if event == "READY":
                 self._owns_text = True
-            elif event in ("RESTORED", "CANCELLED"):
+            elif event in ("RELEASED", "CANCELLED"):
                 self._owns_text = False
                 self._settled = True
             return event
@@ -1255,23 +1251,18 @@ class _ClipboardHelper:
         return line.decode("ascii", errors="replace").strip()
 
     def release(self) -> bool:
-        """Put the prior selection back if needed and detach from the helper.
-
-        Returns True unless the helper owned the text and neither RESTORED nor
-        CANCELLED was confirmed (restore error, timeout, or helper exit).
-        """
+        """Release the temporary source and report whether cleanup was confirmed."""
         if self._owns_text:
-            deadline = time.monotonic() + _CLIPBOARD_RESTORE_TIMEOUT
+            deadline = time.monotonic() + _CLIPBOARD_RELEASE_TIMEOUT
             # A failed send may mean the helper already exited after
             # CANCELLED; still read what it reported before judging.
-            self.send(b"RESTORE\n", deadline)
+            self.send(b"RELEASE\n", deadline)
             while self._owns_text:
                 event = self.next_event(max(0.0, deadline - time.monotonic()))
                 if event is None or event == "ERR":
                     break
         settled = self._settled or (not self._owns_text and not self._eof)
-        # EOF tells a helper that still owns the text to restore on its own;
-        # one serving the restored selection keeps running until replaced.
+        # EOF also releases our source if the command did not reach the helper.
         for pipe in (self._proc.stdin, self._proc.stdout):
             if pipe is not None:
                 with contextlib.suppress(OSError):
@@ -2011,8 +2002,8 @@ class InputBackend:
         """Type arbitrary Unicode text using wtype or a temporary clipboard paste.
 
         The clipboard route hands the text to ``kwin_mcp.clipboard``, which
-        snapshots the current selection, offers the text (marked as a secret
-        for KDE clipboard managers) and restores the snapshot after the paste.
+        offers the text with the KDE secret hint and releases its own
+        source after the paste. The previous selection may be lost.
         The paste chord is sent only after the helper owns the selection and
         has armed transfer counting, so a failed or slow copy never pastes
         stale content. The chord follows the focused window's class: Ctrl+Shift+V
@@ -2037,11 +2028,11 @@ class InputBackend:
             ``TypeRoute(kind="wtype")`` if wtype succeeded;
             ``TypeRoute(kind="paste", chord=<chord>)`` if the text was
             transferred to a client that requested it after the paste chord and
-            the helper then confirmed that the prior selection was restored or
+            the helper confirmed that the temporary selection was released or
             replaced by a newer copy. None without touching the clipboard or
             pressing any key for a target with no safe paste chord and for text
             over the helper's 1 MiB limit; None when any step or the
-            restoration fails or times out.
+            release fails or times out.
         """
         env = {**os.environ, **(env or {})}
 
@@ -2115,8 +2106,8 @@ class InputBackend:
             self.keyboard_key(chord)
             transferred = helper.next_event(_CLIPBOARD_TRANSFER_TIMEOUT) == "TRANSFERRED"
         finally:
-            restored = helper.release()
-        return transferred and restored
+            released = helper.release()
+        return transferred and released
 
     def close(self) -> None:
         """Close the EIS connection."""

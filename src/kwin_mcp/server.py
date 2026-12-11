@@ -1155,7 +1155,7 @@ def keyboard_type(
         bool, Field(description="Repeat the text in the result (default: only its length).")
     ] = False,
 ) -> KeyboardTypeResult:
-    """Insert text at the keyboard focus. keys = per-key US-QWERTY events (rejects other characters before sending anything); unicode = wtype, else a private clipboard paste that restores the previous selection."""  # noqa: E501
+    """Insert text at the keyboard focus. keys = per-key US-QWERTY events (rejects other characters before sending anything); unicode = wtype, else a private clipboard paste that releases its temporary source. The previous selection may be lost."""  # noqa: E501
     return engine.keyboard_type(text=text, method=method, capture=capture, echo=echo)
 
 

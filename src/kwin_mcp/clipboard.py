@@ -10,110 +10,36 @@ wl_proxy_marshal_array_constructor_versioned, using wl_interface/wl_message
 tables that match generated protocol code. Events arrive through
 wl_proxy_add_dispatcher.
 
-Invocation: ``sys.executable -m kwin_mcp.clipboard`` with no arguments. There
-is no console entry point. The helper inherits WAYLAND_DISPLAY and
-XDG_RUNTIME_DIR from the parent.
+Invocation: `python -m kwin_mcp.clipboard [--release-only]`. The optional
+flag lets callers require a helper that supports release-only cleanup.
 
 stdin command protocol (binary-safe framing):
 
     COPY <len>\\n<len raw bytes>
-        One COPY per process; len <= MAX_COPY_BYTES is checked before any
-        payload is buffered. The helper first snapshots EVERY MIME type of
-        the current selection, with per-MIME, total and count bounds and a
-        deadline. If a read is partial, errors or exceeds a bound, or if the
-        selection changes mid-snapshot, the snapshot fails before anything
-        is mutated. An empty selection is recorded as "empty", not as a
-        failure. On success the helper creates a source offering
-        ``text/plain;charset=utf-8``, ``text/plain`` and the KDE secret
-        marker ``x-kde-passwordManagerHint``, calls set_selection, completes
-        a compositor roundtrip and only then prints ``READY``. If stdin
-        closes before set_selection, the helper aborts without mutating
-        anything. Any failure before READY prints ``ERR`` and exits 2. The
-        one exception is a set_selection roundtrip timeout: the helper then
-        tries a bounded restore. If that installs a non-empty prior
-        clipboard, it still prints ``ERR`` (no READY, so the parent must not
-        paste) but keeps serving the restored clipboard like any restored
-        owner, until a later copy or compositor disconnect, and exits 2.
+        One COPY per process, limited to MAX_COPY_BYTES. Offer text/plain
+        (with and without a UTF-8 charset) and x-kde-passwordManagerHint.
+        READY confirms the compositor processed the selection request.
     ARM\\n
-        Arms paste-completion accounting; prints ``ARMED``. Only a
-        text/plain* send that completes (fully written and closed) AFTER
-        arming counts as the requested paste and emits ``TRANSFERRED``;
-        sends completed before ARMED, sends for the secret-hint MIME, and
-        sends ending in EPIPE/error never count. A manager peeking at the
-        text MIME before ARMED cannot fake completion.
-    RESTORE\\n
-        If our source still owns the selection (no ``cancelled`` observed),
-        it is replaced by a restore source re-offering every snapshotted MIME
-        type and payload (or the selection is cleared when the prior
-        selection was empty). A roundtrip completes and ``RESTORED`` prints.
-        If the prior
-        selection was empty, the helper then exits 0. Otherwise it stays
-        alive serving the restored data until a later selection cancels it
-        (exit 0) or the compositor connection ends; like wl-copy there is no
-        lifetime cap. Once ``cancelled`` has been
-        observed the helper has already exited, so it never restores over
-        the new copy. A failed restore prints ``ERR`` and exits 2.
+        Reply ARMED and count the first fully written text send as
+        TRANSFERRED. Hint sends and failed sends never count.
+    RELEASE\\n
+        Destroy our temporary source, confirm with a roundtrip, reply
+        RELEASED and exit. An already observed replacement emits CANCELLED
+        and exits. Legacy RESTORE requests release the source too and use
+        CANCELLED as the completion reply for older clients.
     QUIT\\n
-        While idle: clean exit. While owning the injected selection: bounded
-        restore, then continue like stdin EOF. While restore-owned: treated
-        like stdin EOF; the helper keeps serving, because exiting would drop
-        the restored selection.
+        Exit and release any temporary source. EOF, timeout, signal, and
+        terminal errors also release it.
 
-Framing errors are terminal: a malformed or oversized COPY header, an
-unknown command, a command line over MAX_HEADER_BYTES, or buffered input over
-MAX_INBUF_BYTES prints a single ``ERR protocol <why>``. Command headers are
-validated as soon as a complete line is buffered, including while the helper
-is still connecting to the compositor, so a bad COPY header is rejected
-before its payload is buffered. Every remaining byte
-is discarded and never parsed as a command, and stdin is swapped for
-/dev/null so a parent that is still writing gets EPIPE instead of blocking.
-If nothing is owned, the helper exits 2. If the injected secret is owned, it
-runs the bounded restore and then keeps serving the restored clipboard. The
-exit code is 2 in all of these cases. Semantic errors on well-formed frames
-(``busy``, ``cannot arm now``, ``nothing to restore``) are single ERR lines
-and leave the helper running.
-
-stdout event lines: READY, ARMED, TRANSFERRED, CANCELLED, RESTORED,
-ERR <why>. stderr carries diagnostics only; payload bytes never reach argv,
-the environment, stdout, or any file.
-
-Honest boundaries (Wayland provides no stronger guarantees):
-
-- ``send`` carries no requester identity: ``TRANSFERRED`` means *some* client
-  fully read a text MIME while armed, not provably the intended app. The
-  secret marker suppresses cooperative clipboard managers (Klipper stores
-  hinted selections transiently, never in history); a non-cooperative
-  manager reading ``text/plain`` anyway can still observe or falsely
-  complete the transfer. There is no compare-and-swap on the selection: a
-  third-party copy landing between our last dispatched event and RESTORE is
-  undetectable.
-- Bytes already written to a ``send`` fd remain readable by that requester
-  after our selection is replaced; late/second ``receive`` requests are
-  served only while we own the selection and are not guaranteed otherwise.
-- Observed ``cancelled`` on our source is authoritative for "another client
-  now owns the selection" and always ends the helper without restoring over
-  the new copy.
-- After ``RESTORED`` the process is intentionally persistent (like
-  wl-copy): the restored selection lives only as long as its owner process.
-  The parent must start the helper in its own session and must not signal
-  it after ``RESTORED``. stdin EOF while restore-owned is ignored and the
-  helper keeps serving. stdin EOF, a phase deadline, or a display error
-  while the injected secret is still owned triggers a best-effort bounded
-  restore. It is event-driven, with no fixed sleep. If a non-empty prior
-  selection was restored, the helper keeps serving it after the parent is
-  gone. SIGTERM/SIGINT perform the same bounded restore and then exit,
-  which drops the restored source.
-- The injected secret and the snapshotted bytes are held in bytearrays that
-  are wiped on every exit path. The secret is never persisted in files and
-  is wiped once the restore swap completes. Python object lifetimes make an
-  absolute zero-copy guarantee impossible; only the canonical buffers are
-  wiped. The payload served for the marker MIME is the inert string
-  "secret".
-
-Exit codes: 0 for clean completion (including the CANCELLED path and
-SIGTERM), 1 for startup or usage failure (no libwayland, no compositor, no
-data-control), 2 for failure before READY, a failed restore, or a runtime
-protocol/compositor error.
+Wayland data-control has no atomic compare-and-swap for restoring a selection.
+Cleanup only destroys our own source. A previous selection may be lost.
+A newer selection stays with its owner even if CANCELLED is still queued.
+TRANSFERRED means a client finished reading the text while armed. Wayland
+does not identify the reader, and a client may keep the bytes it already read.
+The KDE hint keeps the temporary content out of cooperating managers' history.
+Payloads stay in pipes and memory. The helper wipes its canonical buffers.
+Framing errors emit one ERR line and close stdin. Exit codes are 0 for clean
+completion, 1 for startup or usage failure, and 2 for protocol/runtime failure.
 """
 
 import contextlib
@@ -137,27 +63,18 @@ MIME_TEXT = "text/plain"
 MIME_KDE_HINT = "x-kde-passwordManagerHint"
 HINT_PAYLOAD = b"secret"
 
-MAX_MIMES = 32
-MAX_MIME_BYTES = 16 * 1024 * 1024
-MAX_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_COPY_BYTES = 1024 * 1024
 MAX_INBUF_BYTES = MAX_COPY_BYTES + 4096
 MAX_HEADER_BYTES = 64
 
 ROUNDTRIP_DEADLINE_S = 1.5
-SNAPSHOT_DEADLINE_S = 3.0
 SET_ROUNDTRIP_S = 2.0
 SEND_DEADLINE_S = 30.0
 UNARMED_DEADLINE_S = 60.0
 ARMED_DEADLINE_S = 120.0
-RESTORE_ROUNDTRIP_S = 3.0
-# Worst-case helper-internal time from COPY to READY: two connect roundtrips,
-# snapshot and the set_selection roundtrip. The parent's READY timeout must
-# exceed this plus interpreter startup. RESTORE -> RESTORED is bounded by
-# RESTORE_ROUNDTRIP_S. The module is safe to import for these constants:
-# libwayland is loaded only in main().
-READY_BUDGET_S = 2 * ROUNDTRIP_DEADLINE_S + SNAPSHOT_DEADLINE_S + SET_ROUNDTRIP_S
-RESTORED_OWNER_NO_DEADLINE = float("inf")
+RELEASE_ROUNDTRIP_S = 3.0
+# COPY to READY includes two connect roundtrips and the set_selection roundtrip.
+READY_BUDGET_S = 2 * ROUNDTRIP_DEADLINE_S + SET_ROUNDTRIP_S
 IDLE_DEADLINE_S = 3600.0
 
 _OP_DISPLAY_SYNC = 0
@@ -172,7 +89,6 @@ _OP_DEV_SET_SELECTION = 0
 _OP_DEV_DESTROY = 1
 _OP_SRC_OFFER = 0
 _OP_SRC_DESTROY = 1
-_OP_OFFER_RECEIVE = 0
 _OP_OFFER_DESTROY = 1
 
 
@@ -407,23 +323,21 @@ def _sig_args(sig: bytes) -> list[int]:
 class _SendCtx:
     """One in-flight non-blocking write to a requester's fd."""
 
-    __slots__ = ("data", "deadline", "fd", "mime", "offset", "source_kind")
+    __slots__ = ("data", "deadline", "fd", "mime", "offset")
 
-    def __init__(self, fd: int, mime: str, data: bytes | bytearray, source_kind: str) -> None:
+    def __init__(self, fd: int, mime: str, data: bytes | bytearray) -> None:
         self.fd = fd
         self.mime = mime
         self.data = data
         self.offset = 0
         self.deadline = time.monotonic() + SEND_DEADLINE_S
-        self.source_kind = source_kind
 
 
 class _SourceCtx:
-    __slots__ = ("alive", "kind", "payloads", "proxy")
+    __slots__ = ("alive", "payloads", "proxy")
 
-    def __init__(self, proxy: int, kind: str, payloads: dict[str, bytes | bytearray]) -> None:
+    def __init__(self, proxy: int, payloads: dict[str, bytes | bytearray]) -> None:
         self.proxy = proxy
-        self.kind = kind  # "secret" | "restore"
         self.payloads = payloads
         self.alive = True
 
@@ -458,21 +372,15 @@ class _ClipboardHelper:
         self._global_names: list[tuple[int, str, int]] = []  # (name, iface, ver)
         self._seat_globals: list[tuple[int, int]] = []
 
-        self._sel_offer = 0
-        self._offer_mimes: dict[int, list[str]] = {}
-        self._stale_offers: list[int] = []
-        self._sel_gen = 0
-        self._snapshot_offer = 0
+        self._offers: list[int] = []
 
-        # idle|setting|own-unarmed|own-armed|restoring|restore-owned
+        # idle|setting|own-unarmed|own-armed
         self.phase = "idle"
         self.phase_deadline = time.monotonic() + IDLE_DEADLINE_S
         self._secret: bytearray | None = None
-        self._prior: list[tuple[str, bytearray]] | None = None
         self._copied = False
         self._set_cancelled = False
         self._secret_src: _SourceCtx | None = None
-        self._restore_src: _SourceCtx | None = None
         self._sends: list[_SendCtx] = []
         self._writable: set[int] = set()
         self._transferred = False
@@ -546,11 +454,6 @@ class _ClipboardHelper:
         except Exception:
             pass  # teardown must never raise
         self._handlers.pop(int(proxy), None)
-
-    def _destroy_offer(self, offer: int) -> None:
-        """Destroy an offer exactly once; _offer_mimes tracks live offers."""
-        if offer and self._offer_mimes.pop(offer, None) is not None:
-            self._destroy_proxy(offer, _OP_OFFER_DESTROY)
 
     # -- event dispatch -----------------------------------------------------
 
@@ -637,7 +540,7 @@ class _ClipboardHelper:
                 elif n > MAX_COPY_BYTES:
                     self._protocol_error("copy length out of bounds")
                 return  # a valid COPY header is followed by payload, not lines
-            if cmd not in (b"ARM", b"RESTORE", b"QUIT"):
+            if cmd not in (b"ARM", b"RELEASE", b"RESTORE", b"QUIT"):
                 self._protocol_error("unknown command")
                 return
 
@@ -647,9 +550,8 @@ class _ClipboardHelper:
         Remaining bytes may be payload, so nothing after the bad frame is ever
         parsed as a command. stdin is replaced with /dev/null so a parent
         still writing gets EPIPE instead of blocking. Exactly one ERR line
-        is printed. Nothing owned -> exit 2. Injected secret owned -> bounded
-        restore, then keep serving the restored clipboard (never dropped).
-        Restore-owned -> keep serving. The final exit code is 2.
+        is printed. Cleanup releases any temporary source. The final exit
+        code is 2.
         """
         self._protocol_failed = True
         self._inbuf[:] = bytes(len(self._inbuf))
@@ -669,11 +571,10 @@ class _ClipboardHelper:
         if self.phase == "idle":
             self._done = True
 
-    def _pump(self, deadline: float, read_fds: tuple[int, ...] = ()) -> set[int]:
+    def _pump(self, deadline: float) -> None:
         """Dispatch queued events, flush, then poll once up to ``deadline``.
 
-        Returns the set of caller-supplied fds that are ready. stdin bytes are
-        buffered (commands run only in the main loop); Wayland events are
+        stdin bytes are buffered for the main loop. Wayland events are
         dispatched inline. Sets self._writable for send fds.
         """
         wl = self._wl.lib
@@ -695,7 +596,7 @@ class _ClipboardHelper:
                 self._diag("flush failed")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return set()
+                return
 
             p = select.poll()
             p.register(self.wl_fd, select.POLLIN)
@@ -703,8 +604,6 @@ class _ClipboardHelper:
                 p.register(self._sig_r, select.POLLIN)
             if self._stdin_open:
                 p.register(0, select.POLLIN)
-            for fd in read_fds:
-                p.register(fd, select.POLLIN)
             for c in self._sends:
                 p.register(c.fd, select.POLLOUT)
             try:
@@ -712,7 +611,6 @@ class _ClipboardHelper:
             except InterruptedError:
                 continue
 
-            ready: set[int] = set()
             wl_ready = False
             for fd, ev in events:
                 if fd == self._sig_r:
@@ -724,9 +622,6 @@ class _ClipboardHelper:
                 elif fd == 0:
                     if ev & (select.POLLIN | select.POLLHUP | select.POLLERR):
                         self._read_stdin()
-                elif fd in read_fds:
-                    if ev & (select.POLLIN | select.POLLHUP | select.POLLERR):
-                        ready.add(fd)
                 else:
                     for c in self._sends:
                         if c.fd == fd and ev & (select.POLLOUT | select.POLLERR | select.POLLHUP):
@@ -737,7 +632,7 @@ class _ClipboardHelper:
                 raise _AbortError(self._abort_pending)
             if self._protocol_failed and self.phase == "idle":
                 raise _AbortError("stdin protocol error")
-            return ready
+            return
 
     def _display_error(self) -> str:
         err = self._wl.lib.wl_display_get_error(self.display)
@@ -838,35 +733,18 @@ class _ClipboardHelper:
 
     def _on_device(self, name: str, args: list) -> None:
         if name == "data_offer":
-            offer = int(args[0] or 0)
-            self._offer_mimes[offer] = []
+            offer = int(args[0])
+            self._offers.append(offer)
             self._add_dispatcher(offer)
-
-            def on_offer(n: str, a: list, p: int = offer) -> None:
-                if n == "offer" and p in self._offer_mimes:
-                    self._offer_mimes[p].append(a[0])
-
-            self._register(offer, on_offer)
-        elif name == "selection":
-            offer = int(args[0] or 0)
-            old = self._sel_offer
-            self._sel_gen += 1
-            self._sel_offer = offer
-            if old and old != offer:
-                # Defer destroy: a snapshot may still marshal receive on it.
-                self._stale_offers.append(old)
         elif name == "finished":
             self._abort_pending = "data-control device finished"
-        # primary_selection intentionally ignored (regular clipboard only).
 
-    def _reap_stale_offers(self) -> None:
-        keep = []
-        for offer in self._stale_offers:
-            if offer == self._snapshot_offer:
-                keep.append(offer)
-            else:
-                self._destroy_offer(offer)
-        self._stale_offers = keep
+    def _discard_offers(self) -> None:
+        # Dispatch has consumed the MIME advertisements. We never read
+        # the clipboard, so neither regular nor primary offers are needed.
+        for offer in self._offers:
+            self._destroy_proxy(offer, _OP_OFFER_DESTROY)
+        self._offers.clear()
 
     def _on_source(self, ctx: _SourceCtx, name: str, args: list) -> None:
         if name == "send":
@@ -877,7 +755,7 @@ class _ClipboardHelper:
             payload = ctx.payloads.get(mime, b"")
             with contextlib.suppress(OSError):
                 fcntl.fcntl(fd, fcntl.F_SETFL, os.O_NONBLOCK)
-            self._sends.append(_SendCtx(fd, mime, payload, ctx.kind))
+            self._sends.append(_SendCtx(fd, mime, payload))
         elif name == "cancelled":
             self._handle_cancelled(ctx)
 
@@ -887,113 +765,20 @@ class _ClipboardHelper:
             return
         ctx.alive = False
         for c in list(self._sends):
-            if c.source_kind == ctx.kind:
-                self._drop_send(c)
+            self._drop_send(c)
         self._destroy_proxy(ctx.proxy, _OP_SRC_DESTROY)
 
     def _handle_cancelled(self, ctx: _SourceCtx) -> None:
-        if ctx.kind == "secret":
-            self._retire(ctx)
-            if ctx is self._secret_src:
-                self._secret_src = None
-            if self.phase == "restoring" or self.phase == "setting":
-                # Expected self-cancel while swapping (restoring) or a lost
-                # race while setting (recorded, reported after roundtrip).
-                if self.phase == "setting":
-                    self._set_cancelled = True
-                return
-            # External replacement while we owned the injected selection:
-            # never restore over the new copy.
-            self._say("CANCELLED")
-            self._wipe_secret()
-            self._done = True
-        else:  # restore source replaced: job complete
-            self._retire(ctx)
-            if ctx is self._restore_src:
-                self._restore_src = None
-            self._say("CANCELLED")
-            self._done = True
+        self._retire(ctx)
+        self._secret_src = None
+        if self.phase == "setting":
+            self._set_cancelled = True
+            return
+        self._say("CANCELLED")
+        self._wipe_secret()
+        self._done = True
 
-    # -- snapshot ------------------------------------------------------------
-
-    def _receive_mime(self, offer: int, mime: str, deadline: float) -> bytearray:
-        rfd, wfd = os.pipe()
-        try:
-            self._marshal(offer, _OP_OFFER_RECEIVE, [("s", mime), ("h", wfd)])
-        finally:
-            os.close(wfd)
-        gen = self._sel_gen
-        buf = bytearray()
-        try:
-            os.set_blocking(rfd, False)
-            while True:
-                if len(buf) > MAX_MIME_BYTES:
-                    raise _AbortError("mime exceeds size cap")
-                ready = self._pump(deadline, (rfd,))
-                if self._sel_gen != gen:
-                    raise _AbortError("selection changed")
-                if rfd not in ready:
-                    if time.monotonic() >= deadline:
-                        raise _AbortError("read timed out")
-                    continue
-                try:
-                    chunk = os.read(rfd, 65536)
-                except BlockingIOError:
-                    continue
-                except OSError as exc:
-                    raise _AbortError(f"read error: {exc}") from exc
-                if not chunk:
-                    return buf
-                buf += chunk
-        finally:
-            os.close(rfd)
-
-    def _snapshot(self, deadline: float) -> bool:
-        """Capture all MIME payloads of the current selection.
-
-        True + fills self._prior on success; False + ERR on failure.
-        Never mutates compositor state on failure.
-        """
-        offer = self._sel_offer
-        if not offer:
-            self._prior = []
-            return True
-        mimes = list(self._offer_mimes.get(offer, []))
-        if len(mimes) > MAX_MIMES:
-            self._fail("snapshot too many mimes")
-            return False
-        gen = self._sel_gen
-        self._snapshot_offer = offer
-        prior: list[tuple[str, bytearray]] = []
-        total = 0
-        try:
-            for mime in mimes:
-                data = self._receive_mime(offer, mime, deadline)
-                total += len(data)
-                if total > MAX_TOTAL_BYTES:
-                    raise _AbortError("total size cap exceeded")
-                prior.append((mime, data))
-                if self._sel_gen != gen:
-                    raise _AbortError("selection changed")
-        except _AbortError as exc:
-            for _m, d in prior:
-                d[:] = bytes(len(d))
-            if not self._protocol_failed:
-                self._fail(f"snapshot {exc}")  # a protocol error already printed
-            return False
-        finally:
-            self._snapshot_offer = 0
-            self._destroy_offer(offer)
-            if self._sel_offer == offer:
-                self._sel_offer = 0
-        self._prior = prior
-        return True
-
-    # -- sources --------------------------------------------------------------
-
-    def _new_source(
-        self, kind: str, payloads: dict[str, bytes | bytearray], mimes: list[str]
-    ) -> _SourceCtx:
+    def _new_source(self, payloads: dict[str, bytes | bytearray]) -> _SourceCtx:
         assert self.tables is not None
         src = self._marshal_new(
             self.manager,
@@ -1002,10 +787,10 @@ class _ClipboardHelper:
             self.manager_version,
             [("n", 0)],
         )
-        ctx = _SourceCtx(src, kind, payloads)
+        ctx = _SourceCtx(src, payloads)
         self._add_dispatcher(src)
         self._register(src, lambda n, a, c=ctx: self._on_source(c, n, a))
-        for mime in mimes:
+        for mime in payloads:
             self._marshal(src, _OP_SRC_OFFER, [("s", mime)])
         return ctx
 
@@ -1026,21 +811,17 @@ class _ClipboardHelper:
             return
         self._copied = True
         self._secret = payload
-        if not self._snapshot(time.monotonic() + SNAPSHOT_DEADLINE_S):
-            self._fatal_before_ready("snapshot failed")
-            return
         if not self._stdin_open:
             # Parent gave up before READY: abort without mutation.
             self._fatal_before_ready("stdin closed before set_selection")
             return
-        assert self._prior is not None
         payloads: dict[str, bytes | bytearray] = {
             MIME_TEXT_UTF8: payload,
             MIME_TEXT: payload,
             MIME_KDE_HINT: HINT_PAYLOAD,
         }
         try:
-            ctx = self._new_source("secret", payloads, [MIME_TEXT_UTF8, MIME_TEXT, MIME_KDE_HINT])
+            ctx = self._new_source(payloads)
         except _AbortError as exc:
             self._fatal_before_ready(f"copy {exc}")
             return
@@ -1063,19 +844,6 @@ class _ClipboardHelper:
             self._fatal_before_ready("selection replaced during set")
             return
         if not confirmed:
-            # set_selection may have landed, so restore now. READY is never
-            # printed, so the parent must not paste and cannot report success.
-            restored = self._do_restore(RESTORE_ROUNDTRIP_S)
-            if self._done:
-                return  # restore source already replaced (CANCELLED printed)
-            if restored and self._restore_src is not None:
-                # The prior clipboard is back and owned by us. Report the
-                # failed operation, then keep the normal restored-owner loop
-                # (serve until a later copy or compositor disconnect), exit 2.
-                self._wipe_secret()
-                self._fail("set_selection roundtrip timed out; prior clipboard restored")
-                self._exit_code = 2
-                return
             self._fatal_before_ready("set_selection roundtrip timed out")
             return
         self.phase = "own-unarmed"
@@ -1092,89 +860,24 @@ class _ClipboardHelper:
         else:
             self._fail("cannot arm now")
 
-    def _cmd_restore(self) -> None:
-        if self.phase == "restore-owned":
-            self._say("RESTORED")
+    def _cmd_release(self, event: str) -> None:
+        if self._secret_src is None:
+            self._fail("nothing to release")
             return
-        if self.phase not in ("own-unarmed", "own-armed"):
-            self._fail("nothing to restore")
-            return
-        ok = self._do_restore(RESTORE_ROUNDTRIP_S)
-        if self._done:
-            return  # restore source already replaced (CANCELLED printed)
-        if not ok:
-            self._fail("restore failed")
-            self._exit_code = 2
-            self._done = True
-            return
-        self._say("RESTORED")
-        if self._restore_src is None:
-            self._done = True  # prior selection was empty: nothing to serve
-
-    def _do_restore(self, timeout_s: float) -> bool:
-        """Swap our selection for the snapshotted prior content.
-
-        Returns True once a compositor roundtrip confirms the restore source
-        (or the cleared selection) is installed; False on failure. Secret
-        source and injected bytes are released on every path.
-        """
-        assert self.tables is not None
-        self.phase = "restoring"
-        if self._secret_src is not None:
-            # Drop pending secret sends first; the proxy stays alive until the
-            # restore source is confirmed so the swap is a single replacement.
-            for c in list(self._sends):
-                if c.source_kind == "secret":
-                    self._drop_send(c)
-        ok = False
-        try:
-            if self._prior:
-                payloads: dict[str, bytes | bytearray] = dict(self._prior)
-                ctx = self._new_source("restore", payloads, [m for m, _ in self._prior])
-                self._marshal(self.device, _OP_DEV_SET_SELECTION, [("o", ctx.proxy)])
-                self._restore_src = ctx
-                if not self._roundtrip(timeout_s):
-                    self._retire(ctx)
-                    self._restore_src = None
-                    return False
-            else:
-                self._marshal(self.device, _OP_DEV_SET_SELECTION, [("o", None)])
-                if not self._roundtrip(timeout_s):
-                    return False
-            ok = True
-            return True
-        except _AbortError:
-            return False
-        finally:
-            if self._secret_src is not None:
-                self._retire(self._secret_src)
-                self._secret_src = None
-            self._wipe_secret()
-            if self._restore_src is not None and not self._restore_src.alive:
-                self._restore_src = None  # replaced mid-restore by a new copy
-            if ok:
-                self.phase = "restore-owned"
-                # No expiry: the restored clipboard lives until replaced or
-                # until the compositor disconnects (wl-copy semantics).
-                self.phase_deadline = RESTORED_OWNER_NO_DEADLINE
-            else:
-                self.phase = "idle"
-
-    def _cmd_quit(self) -> None:
-        if self.phase == "restore-owned":
-            # Persisting the restored selection matters more than exiting.
-            self._stdin_open = False
-            return
-        if self.phase in ("own-unarmed", "own-armed") and self._do_restore(RESTORE_ROUNDTRIP_S):
-            self._say("RESTORED")
-            # Keep serving like the EOF path when a restore source is
-            # owned; only exit when nothing is owned.
-            if self._restore_src is not None:
-                self._stdin_open = False
-                return
+        # Retire this source only. An unconditional set_selection (even
+        # with NULL) could replace a newer copy whose cancellation is queued.
+        self._retire(self._secret_src)
+        self._secret_src = None
+        self._wipe_secret()
         self._done = True
-        if not self._protocol_failed:
-            self._exit_code = 0  # a recorded protocol failure stays exit 2
+        confirmed = self._roundtrip(RELEASE_ROUNDTRIP_S)
+        if self._protocol_failed:
+            return
+        if confirmed:
+            self._say(event)
+        else:
+            self._fail("source release roundtrip timed out")
+            self._exit_code = 2
 
     def _parse_commands(self) -> None:
         while True:
@@ -1214,12 +917,13 @@ class _ClipboardHelper:
                 self._pending_copy_len = n
             elif cmd == b"ARM":
                 self._cmd_arm()
-            elif cmd == b"RESTORE":
-                self._cmd_restore()
-            elif cmd == b"QUIT":
-                self._cmd_quit()
+            elif cmd in (b"RELEASE", b"RESTORE"):
+                self._cmd_release("RELEASED" if cmd == b"RELEASE" else "CANCELLED")
                 if self._done:
                     return
+            elif cmd == b"QUIT":
+                self._done = True
+                return
             else:
                 self._protocol_error("unknown command")
                 return
@@ -1250,7 +954,6 @@ class _ClipboardHelper:
             self._sends.remove(c)
         if (
             completed
-            and c.source_kind == "secret"
             and self.phase == "own-armed"
             and c.mime in (MIME_TEXT_UTF8, MIME_TEXT)
             and not self._transferred
@@ -1267,27 +970,9 @@ class _ClipboardHelper:
 
     def _wipe_all(self) -> None:
         self._wipe_secret()
-        if self._prior:
-            for _m, d in self._prior:
-                d[:] = bytes(len(d))
-            self._prior = None
         self._inbuf[:] = bytes(len(self._inbuf))
         self._inbuf.clear()
         self._scan_pos = 0
-
-    # -- abort paths ------------------------------------------------------------
-
-    def _abort_owned(self, persist: bool) -> None:
-        """Parent vanished / deadline / signal while we own the selection."""
-        self._diag("abort while selection owned; best-effort restore")
-        if self._do_restore(RESTORE_ROUNDTRIP_S):
-            self._say("RESTORED")
-            if persist and self._restore_src is not None:
-                return  # keep serving restored data without the parent
-        else:
-            self._diag("best-effort restore failed")
-            self._exit_code = 2
-        self._done = True
 
     # -- main loop --------------------------------------------------------------
 
@@ -1303,56 +988,14 @@ class _ClipboardHelper:
 
         try:
             while not self._done:
-                self._reap_stale_offers()
+                self._discard_offers()
                 self._service_sends()
                 self._parse_commands()
-                if self._done:
+                if self._done or not self._stdin_open or time.monotonic() >= self.phase_deadline:
                     break
-
-                if self.phase == "idle" and (
-                    not self._stdin_open or time.monotonic() > self.phase_deadline
-                ):
-                    break  # nothing owned: parent gone or never sent COPY
-                if not self._stdin_open and self.phase in (
-                    "own-unarmed",
-                    "own-armed",
-                    "setting",
-                    "restoring",
-                ):
-                    self._abort_owned(persist=True)
-                    continue
-                if self.phase in ("own-unarmed", "own-armed") and (
-                    time.monotonic() > self.phase_deadline
-                ):
-                    self._diag("phase deadline reached")
-                    self._abort_owned(persist=True)
-                    continue
-
-                # Block until an event, a send, stdin, or a deadline tick.
-                tick = min(time.monotonic() + 0.25, self.phase_deadline)
-                try:
-                    self._pump(tick)
-                except _AbortError as exc:
-                    if self.phase in (
-                        "own-unarmed",
-                        "own-armed",
-                        "setting",
-                        "restoring",
-                    ):
-                        self._diag(f"display error: {exc}")
-                        self._abort_owned(persist=True)
-                        continue
-                    raise
+                self._pump(min(time.monotonic() + 0.25, self.phase_deadline))
         except _TerminateError:
-            if self.phase in (
-                "own-unarmed",
-                "own-armed",
-                "setting",
-                "restoring",
-            ):
-                self._abort_owned(persist=False)
-            if not self._protocol_failed:
-                self._exit_code = 0  # a recorded protocol failure stays exit 2
+            pass
         except _AbortError as exc:
             if not self._protocol_failed:
                 self._fail(str(exc))  # a protocol error already printed its ERR
@@ -1367,14 +1010,10 @@ class _ClipboardHelper:
             with contextlib.suppress(OSError):
                 os.close(c.fd)
         self._sends.clear()
-        for offer in list(self._offer_mimes):
-            self._destroy_offer(offer)
-        self._stale_offers.clear()
-        for ctx in (self._secret_src, self._restore_src):
-            if ctx is not None:
-                self._retire(ctx)
-        self._secret_src = None
-        self._restore_src = None
+        self._discard_offers()
+        if self._secret_src is not None:
+            self._retire(self._secret_src)
+            self._secret_src = None
         if self.device:
             self._destroy_proxy(self.device, _OP_DEV_DESTROY)
             self.device = 0
@@ -1392,8 +1031,8 @@ class _ClipboardHelper:
 
 
 def main() -> int:
-    if len(sys.argv) > 1:
-        sys.stderr.write("usage: python3 -m kwin_mcp.clipboard (no arguments)\n")
+    if sys.argv[1:] not in ([], ["--release-only"]):
+        sys.stderr.write("usage: python3 -m kwin_mcp.clipboard [--release-only]\n")
         return 1
     try:
         wl = _Wl()
