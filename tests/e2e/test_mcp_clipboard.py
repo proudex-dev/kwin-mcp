@@ -36,7 +36,7 @@ APP_WAIT_TIMEOUT_MS = 15000
 UNICODE_MARKER = "비밀-45-한글"
 PRIOR_CLIPBOARD = "prior-45-clipboard"
 # Longer than the old 100 ms readiness guess, shorter than every product bound
-# (the helper's 3 s snapshot deadline and clipboard_write's 5 s readiness wait).
+# clipboard_write's 5 s readiness wait.
 SLOW_BOUNDARY_SECONDS = 1.5
 WL_COPY = shutil.which("wl-copy")
 WL_PASTE = shutil.which("wl-paste")
@@ -235,10 +235,10 @@ async def test_clipboard_write_echoes_long_text_as_its_length() -> None:
         assert await _clipboard_text(client) == long_payload
 
 
-async def test_unicode_paste_restores_prior_clipboard_with_its_own_owner(tmp_path: Path) -> None:
+async def test_unicode_paste_releases_source_after_transfer(tmp_path: Path) -> None:
     async with _session() as (client, info):
         socket = info["wayland_socket"]
-        atspi = await _open_kwrite(client, info, tmp_path, "unicode-restore")
+        atspi = await _open_kwrite(client, info, tmp_path, "unicode-release")
         async with _prior_clipboard_owner(socket, PRIOR_CLIPBOARD) as owner:
             typed, text = await client.call_structured(
                 "keyboard_type", {"text": UNICODE_MARKER, "method": "unicode", "echo": True}
@@ -246,16 +246,13 @@ async def test_unicode_paste_restores_prior_clipboard_with_its_own_owner(tmp_pat
             assert text.splitlines()[0] == f"Typed unicode: {UNICODE_MARKER!r}"
             assert typed["route"] == "paste:ctrl+v", typed
             await _wait_for_text(atspi, UNICODE_MARKER)
-            assert await _clipboard_text(client) == PRIOR_CLIPBOARD
-            # The typed text replaced the original owner, so the restored
-            # selection must be served by a new owner that stays alive.
             assert (
                 await anyio.to_thread.run_sync(lambda: owner.wait(timeout=INPUT_TIMEOUT_SECONDS))
                 == 0
             )
-            assert await _clipboard_text(client) == PRIOR_CLIPBOARD
-            await client.call_structured("keyboard_press", {"keys": "ctrl+v"})
-            await _wait_for_text(atspi, UNICODE_MARKER + PRIOR_CLIPBOARD)
+            assert (await _tool_error(client, "clipboard_read")).startswith(
+                "Failed to read clipboard: "
+            )
 
 
 async def test_unicode_paste_clears_text_when_clipboard_was_empty(tmp_path: Path) -> None:
@@ -272,49 +269,23 @@ async def test_unicode_paste_clears_text_when_clipboard_was_empty(tmp_path: Path
         assert empty_after.startswith("Failed to read clipboard: "), empty_after
 
 
-async def test_unicode_paste_waits_for_slow_prior_owner(tmp_path: Path) -> None:
-    async with _session() as (client, info):
-        socket = info["wayland_socket"]
-        atspi = await _open_kwrite(client, info, tmp_path, "unicode-slow-owner")
-        async with _prior_clipboard_owner(socket, PRIOR_CLIPBOARD) as owner:
-            owner.send_signal(signal.SIGSTOP)
-
-            async def resume_owner() -> None:
-                await anyio.sleep(SLOW_BOUNDARY_SECONDS)
-                owner.send_signal(signal.SIGCONT)
-
-            async with anyio.create_task_group() as group:
-                group.start_soon(resume_owner)
-                _, text = await client.call_structured(
-                    "keyboard_type", {"text": UNICODE_MARKER, "method": "unicode", "echo": True}
-                )
-            assert text.splitlines()[0] == f"Typed unicode: {UNICODE_MARKER!r}"
-            await _wait_for_text(atspi, UNICODE_MARKER)
-            assert await _clipboard_text(client) == PRIOR_CLIPBOARD
-
-
-async def test_unicode_paste_fails_without_pasting_when_prior_owner_never_answers(
-    tmp_path: Path,
-) -> None:
+async def test_unicode_paste_proceeds_while_prior_owner_is_stalled(tmp_path: Path) -> None:
     async with _session() as (client, info):
         socket = info["wayland_socket"]
         atspi = await _open_kwrite(client, info, tmp_path, "unicode-stuck-owner")
         async with _prior_clipboard_owner(socket, PRIOR_CLIPBOARD) as owner:
             owner.send_signal(signal.SIGSTOP)
             try:
-                message = await _tool_error(
-                    client, "keyboard_type", {"text": UNICODE_MARKER, "method": "unicode"}
+                _, text = await client.call_structured(
+                    "keyboard_type", {"text": UNICODE_MARKER, "method": "unicode", "echo": True}
                 )
-                assert message.splitlines()[0] == (
-                    f"Failed to type unicode text ({len(UNICODE_MARKER)} characters)."
-                )
-                assert UNICODE_MARKER not in message
-                # No Ctrl+V was sent, so nothing can arrive late.
-                assert _focused_text(atspi) == ""
-                assert owner.poll() is None
+                assert text.splitlines()[0] == f"Typed unicode: {UNICODE_MARKER!r}"
+                await _wait_for_text(atspi, UNICODE_MARKER)
             finally:
                 owner.send_signal(signal.SIGCONT)
-            assert await _clipboard_text(client) == PRIOR_CLIPBOARD
+            assert (await _tool_error(client, "clipboard_read")).startswith(
+                "Failed to read clipboard: "
+            )
 
 
 async def test_unicode_paste_rejects_oversized_multiline_text_without_side_effects(

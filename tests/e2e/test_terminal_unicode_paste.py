@@ -108,7 +108,7 @@ def test_failed_type_into_stalled_konsole_leaves_next_key_unaltered(
     """A reported failure must not leave anything that changes the next key.
 
     Stopping Konsole holds the paste chord in its event queue until the call
-    has timed out, restored the (empty) prior selection, and reported failure.
+    has timed out, released the temporary source, and reported failure.
     Konsole then handles the chord like any late key, so what it does to the
     following Return is exactly the residue a failed call leaves behind. The
     late chord can add a benign empty line while the window drains its queue;

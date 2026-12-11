@@ -2014,12 +2014,12 @@ slow = false
 mutants = ["M32"]
 
 [items."QA-INP-060"]
-title = "Unicode restores the previous clipboard selection, all formats"
+title = "Unicode paste releases the temporary selection"
 priority = "P1"
 auto = "e2e"
 check = "pytest"
 file = "tests/e2e/test_keyboard_type.py"
-test = "test_unicode_restores_clipboard_all_formats"
+test = "test_unicode_releases_temporary_clipboard"
 extra_tests = []
 slow = false
 mutants = []
@@ -2047,7 +2047,7 @@ slow = false
 mutants = []
 
 [items."QA-INP-063"]
-title = "Unicode 'nothing requested the text' failure restores the clipboard"
+title = "Unicode 'nothing requested the text' failure releases the temporary selection"
 priority = "P1"
 auto = "e2e"
 check = "pytest"
@@ -2069,7 +2069,7 @@ slow = true
 mutants = []
 
 [items."QA-INP-065"]
-title = "Unicode helper phase timeouts (READY 10 s, ARMED 2 s, TRANSFERRED 4 s, RESTORE 5 s)"
+title = "Unicode helper phase timeouts (READY 7 s, ARMED 2 s, TRANSFERRED 4 s, RELEASE 5 s)"
 priority = "P1"
 auto = "e2e"
 check = "pytest"

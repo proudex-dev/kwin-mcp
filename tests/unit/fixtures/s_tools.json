@@ -835,7 +835,7 @@
   {
    "name": "keyboard_type",
    "title": "Type text",
-   "description": "Insert text at the keyboard focus. keys = per-key US-QWERTY events (rejects other characters before sending anything); unicode = wtype, else a private clipboard paste that restores the previous selection.",
+   "description": "Insert text at the keyboard focus. keys = per-key US-QWERTY events (rejects other characters before sending anything); unicode = wtype, else a private clipboard paste that releases its temporary source. The previous selection may be lost.",
    "annotations": {
     "readOnlyHint": false,
     "destructiveHint": true,

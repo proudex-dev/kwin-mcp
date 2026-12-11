@@ -300,7 +300,7 @@ def test_unicode_wtype_or_paste_route_reported(
 
 
 @pytest.mark.qa("QA-INP-060")
-def test_unicode_restores_clipboard_all_formats(engine: AutomationEngine, tmp_path: Path) -> None:
+def test_unicode_releases_temporary_clipboard(engine: AutomationEngine, tmp_path: Path) -> None:
     probe = start_probe_session(engine, tmp_path, enable_clipboard=True)
     socket = _socket(engine)
     offers = {"text/plain": b"keep", "text/html": b"<b>keep</b>"}
@@ -330,10 +330,7 @@ def test_unicode_restores_clipboard_all_formats(engine: AutomationEngine, tmp_pa
         assert result.route == "paste:ctrl+v", result.render()
         _wait_for_entry(probe, "é")
 
-        assert _offered_types(socket) == set(offers)
-        for mime, data in offers.items():
-            assert _wl_paste(socket, "--no-newline", "--type", mime).stdout == data, mime
-        assert engine.clipboard_read() == ClipboardText(text="keep")
+        assert not _offered_types(socket)
     finally:
         owner.kill()
         owner.wait(timeout=WAIT_TIMEOUT_SECONDS)
@@ -362,7 +359,7 @@ def test_nul_and_1mib(engine: AutomationEngine, tmp_path: Path) -> None:
     assert (result.chars, result.echo) == (MAX_COPY_BYTES, f"<{MAX_COPY_BYTES} characters>")
     assert [e["key"] for e in events] == ["Control_L", "v", "v", "Control_L"]
     _wait_until(lambda: _entry_text(probe).startswith("x" * 1000), "the pasted text")
-    _wait_until(lambda: _selection(socket) == SENTINEL.encode(), "the restored selection")
+    _wait_until(lambda: not _offered_types(socket), "the temporary selection to be released")
 
 
 @pytest.mark.qa("QA-INP-063")
@@ -386,7 +383,7 @@ def test_unicode_nothing_requested_text(
     assert str(excinfo.value).splitlines()[0] == "Failed to type unicode text (1 character)."
     # The paste chord went out; the failure is reported after the 4 s transfer bound.
     assert elapsed >= 4.0 * 0.9, elapsed
-    _wait_until(lambda: _selection(socket) == SENTINEL.encode(), "the restored selection")
+    _wait_until(lambda: not _offered_types(socket), "the temporary selection to be released")
 
 
 @pytest.mark.qa("QA-INP-064")

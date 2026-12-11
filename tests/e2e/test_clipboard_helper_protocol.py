@@ -5,16 +5,6 @@ test-owned KWin and only observe external state: the helper's stdout event
 lines and exit code, its upstream ``WAYLAND_DEBUG`` request trace, and the
 selection through ``wl-paste``/``wl-copy``.
 
-The READY-timeout test controls ordering instead of relying on timing. The
-prior selection belongs to an independent real data-control client (this file
-run with ``--held-source``). It holds back only the helper's final snapshot
-request: the first request for the last-offered MIME (a private type no other
-client asks for) that arrives after every other offered MIME has been served.
-That request has already been routed, so the test can SIGSTOP KWin before
-releasing the reply. The snapshot pipe runs directly between the two clients,
-so the snapshot finishes, but the helper's set_selection roundtrip cannot. KWin
-is resumed only after the trace shows the helper's second set_selection (the
-restore request).
 """
 
 from __future__ import annotations
@@ -38,9 +28,7 @@ from kwin_mcp import input as kwin_input
 from kwin_mcp.clipboard import (
     MAX_COPY_BYTES,
     MAX_HEADER_BYTES,
-    RESTORE_ROUNDTRIP_S,
-    SET_ROUNDTRIP_S,
-    SNAPSHOT_DEADLINE_S,
+    RELEASE_ROUNDTRIP_S,
 )
 
 if TYPE_CHECKING:
@@ -50,10 +38,7 @@ if TYPE_CHECKING:
 
 WAIT_TIMEOUT_SECONDS = 5.0
 SECRET = "SECRET-45-helper-한글🔑".encode()
-LATER_COPY = "LATER-45-user-copy"
-SET_SELECTION_REQUEST = re.compile(
-    rb"-> \w+_data_control_device_v1#\d+\.set_selection\(\w+_data_control_source_v1#"
-)
+DESTROY_SOURCE_REQUEST = re.compile(rb"-> \w+_data_control_source_v1#\d+\.destroy\(")
 
 
 # ---------------------------------------------------------------------------
@@ -235,69 +220,6 @@ def helpers() -> Iterator[list[_Proc]]:
 
 
 # ---------------------------------------------------------------------------
-# READY timeout: restored prior selection must stay owned
-# ---------------------------------------------------------------------------
-
-
-def test_ready_timeout_restores_prior_selection_and_keeps_serving(
-    kwin: LiveKWin, helpers: list[_Proc]
-) -> None:
-    env = _client_env(kwin)
-    prior = {
-        "text/plain;charset=utf-8": "PRIOR-45-timeout-유니코드".encode(),
-        "application/x-kwin-mcp-45-held": bytes(range(256)) * 16,
-    }
-    source_args = [sys.executable, str(Path(__file__)), "--held-source"]
-    for mime, data in prior.items():
-        source_args += [mime, data.hex()]
-    source = _Proc(source_args, env)
-    helpers.append(source)
-    assert source.read_line() == "OWNED", source.stderr.decode(errors="replace")
-
-    helper = _spawn_helper(env, trace=True)
-    helpers.append(helper)
-    compositor = _Compositor(_kwin_pid(kwin))
-    try:
-        source.send(b"COUNT\n")
-        helper.send(b"COPY %d\n" % len(SECRET) + SECRET)
-        held = source.read_line(timeout=SNAPSHOT_DEADLINE_S)
-        assert held == f"HELD {list(prior)[-1]}", held
-
-        compositor.stop()
-        stopped_at = time.monotonic()
-        source.send(b"RELEASE\n")
-
-        # The first set_selection installs the injected source; the second is
-        # the restore request sent only after the unanswered roundtrip expired.
-        assert helper.wait_stderr(
-            SET_SELECTION_REQUEST, 2, SET_ROUNDTRIP_S + WAIT_TIMEOUT_SECONDS
-        ), helper.stderr[-2000:].decode(errors="replace")
-        assert time.monotonic() - stopped_at >= SET_ROUNDTRIP_S
-        assert helper.read_line(timeout=0) is None  # no stdout line (no READY) yet
-    finally:
-        compositor.resume()
-
-    first = helper.read_line(timeout=RESTORE_ROUNDTRIP_S + WAIT_TIMEOUT_SECONDS)
-    assert first is not None and first.startswith("ERR "), first
-
-    assert _types(env) == set(prior)
-    for mime, data in prior.items():
-        assert _paste(env, mime) == data
-    assert source.lines_until_eof() == ["CANCELLED"]
-
-    # The restored owner survives the parent closing its pipe.
-    helper.close_stdin()
-    assert _paste(env, "text/plain;charset=utf-8") == prior["text/plain;charset=utf-8"]
-    assert helper.alive()
-
-    _copy(env, LATER_COPY)
-    assert helper.lines_until_eof() == ["CANCELLED"]
-    assert helper.wait() == 2
-    assert _paste(env) == LATER_COPY.encode()
-    assert SECRET not in helper.stderr
-
-
-# ---------------------------------------------------------------------------
 # Framing errors are terminal
 # ---------------------------------------------------------------------------
 
@@ -421,20 +343,10 @@ def test_bad_header_after_connect_prints_a_single_error(
     assert _paste(env) == b"KEEP-69-after-connect"
 
 
-def test_bad_header_during_quit_restore_stays_terminal(
-    kwin: LiveKWin, helpers: list[_Proc]
-) -> None:
-    """Issue #69 follow-up: a framing failure stays exit 2 past QUIT's restore.
-
-    The compositor is stopped after READY, so QUIT's restore roundtrip runs
-    unanswered. The trace's second set_selection proves _cmd_quit consumed QUIT
-    and is inside the restore; only then is the bad header sent, so eager
-    validation records the protocol error while the restore is pending. The
-    helper must still exit 2 — a later _cmd_quit completion must not turn the
-    recorded framing failure into a clean exit.
-    """
+def test_bad_header_during_release_stays_terminal(kwin: LiveKWin, helpers: list[_Proc]) -> None:
+    """A bad frame during the source-destroy roundtrip must keep exit code 2."""
     env = _client_env(kwin)
-    _copy(env, "PRIOR-69-quit-restore")
+    _copy(env, "PRIOR-69-release")
     helper = _spawn_helper(env, trace=True)
     helpers.append(helper)
     helper.send(b"COPY %d\n" % len(SECRET) + SECRET)
@@ -442,11 +354,9 @@ def test_bad_header_during_quit_restore_stays_terminal(
     compositor = _Compositor(_kwin_pid(kwin))
     compositor.stop()
     try:
-        helper.send(b"QUIT\n")
-        # Second set_selection in the trace = the restore request; the helper
-        # is now blocked in the restore roundtrip with the compositor stopped.
+        helper.send(b"RELEASE\n")
         assert helper.wait_stderr(
-            SET_SELECTION_REQUEST, 2, RESTORE_ROUNDTRIP_S + WAIT_TIMEOUT_SECONDS
+            DESTROY_SOURCE_REQUEST, 1, RELEASE_ROUNDTRIP_S + WAIT_TIMEOUT_SECONDS
         ), helper.stderr[-2000:].decode(errors="replace")
         helper.send(b"BOGUS-69\n")
         assert helper.lines_until_eof() == ["ERR protocol unknown command"]
@@ -473,7 +383,7 @@ def test_malformed_frame_is_terminal(kwin: LiveKWin, helpers: list[_Proc], frame
     assert _paste(env) == b"KEEP-45-malformed"
 
 
-def test_framing_error_while_owned_restores_and_keeps_serving(
+def test_framing_error_while_owned_releases_the_source(
     kwin: LiveKWin, helpers: list[_Proc]
 ) -> None:
     env = _client_env(kwin)
@@ -485,16 +395,8 @@ def test_framing_error_while_owned_restores_and_keeps_serving(
     assert _paste(env, "text/plain;charset=utf-8") == SECRET
 
     helper.send(b"BOGUS\nARM\n")
-    first = helper.read_line()
-    assert first is not None and first.startswith("ERR "), first
-    assert helper.read_line() == "RESTORED"
-    assert _paste(env) == b"PRIOR-45-owned"
-    assert helper.alive()
-
-    _copy(env, LATER_COPY)
-    assert helper.lines_until_eof() == ["CANCELLED"]
-    assert helper.wait() == 2
-    assert _paste(env) == LATER_COPY.encode()
+    _assert_single_protocol_error(helper)
+    assert not _types(env)
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +405,7 @@ def test_framing_error_while_owned_restores_and_keeps_serving(
 
 # A stand-in for ``python -m kwin_mcp.clipboard``: it speaks the line protocol,
 # answers every phase except the one named in FAKE_HELPER_STALL, and
-# logs each command it reads, so the test sees whether RESTORE was still sent.
+# logs each command it reads, so the test sees whether RELEASE was still sent.
 _FAKE_HELPER = r"""
 import os, sys, time
 stall = os.environ["FAKE_HELPER_STALL"]
@@ -530,9 +432,9 @@ while True:
             say("ARMED")
             if stall != "TRANSFERRED":
                 say("TRANSFERRED")
-    elif command[0] == "RESTORE":
-        if stall != "RESTORED":
-            say("RESTORED")
+    elif command[0] == "RELEASE":
+        if stall != "RELEASED":
+            say("RELEASED")
 """
 
 
@@ -541,11 +443,11 @@ while True:
     ("stall", "timeout_attr", "sent"),
     [
         ("READY", "_CLIPBOARD_READY_TIMEOUT", ["COPY"]),
-        ("ARMED", "_CLIPBOARD_ARM_TIMEOUT", ["COPY", "ARM", "RESTORE"]),
-        ("TRANSFERRED", "_CLIPBOARD_TRANSFER_TIMEOUT", ["COPY", "ARM", "RESTORE"]),
-        ("RESTORED", "_CLIPBOARD_RESTORE_TIMEOUT", ["COPY", "ARM", "RESTORE"]),
+        ("ARMED", "_CLIPBOARD_ARM_TIMEOUT", ["COPY", "ARM", "RELEASE"]),
+        ("TRANSFERRED", "_CLIPBOARD_TRANSFER_TIMEOUT", ["COPY", "ARM", "RELEASE"]),
+        ("RELEASED", "_CLIPBOARD_RELEASE_TIMEOUT", ["COPY", "ARM", "RELEASE"]),
     ],
-    ids=["ready-10s", "armed-2s", "transferred-4s", "restore-5s"],
+    ids=["ready-7s", "armed-2s", "transferred-4s", "release-5s"],
 )
 def test_helper_phase_timeouts(
     monkeypatch: pytest.MonkeyPatch,
@@ -556,13 +458,13 @@ def test_helper_phase_timeouts(
 ) -> None:
     """A helper stalling in one phase fails the paste after that phase's bound.
 
-    The bounds are the 0.11 ones (READY 10 s incl. margin, ARMED 2 s,
-    TRANSFERRED 4 s, RESTORE 5 s). Once the helper owns the text, RESTORE is
+    The bounds are (READY 7 s incl. margin, ARMED 2 s,
+    TRANSFERRED 4 s, RELEASE 5 s). Once the helper owns the text, RELEASE is
     still sent whatever phase stalled. The failure is the ``None`` route that
     the engine words as ``Failed to type unicode text (N characters).``.
     """
     bound = float(getattr(kwin_input, timeout_attr))
-    expected_bound = {"READY": 10.0, "ARMED": 2.0, "TRANSFERRED": 4.0, "RESTORED": 5.0}[stall]
+    expected_bound = {"READY": 7.0, "ARMED": 2.0, "TRANSFERRED": 4.0, "RELEASED": 5.0}[stall]
     assert bound == pytest.approx(expected_bound, abs=0.5), (timeout_attr, bound)
 
     package = tmp_path / "fake" / "kwin_mcp"
@@ -591,7 +493,7 @@ def test_helper_phase_timeouts(
         # A15: lower bound = stated value minus 10 %, upper bound 3x.
         assert bound * 0.9 <= elapsed <= bound * 3, (stall, elapsed)
         commands = log.read_text(encoding="utf-8").splitlines()
-        assert [c for c in commands if c in {"COPY", "ARM", "RESTORE"}] == sent, commands
+        assert [c for c in commands if c in {"COPY", "ARM", "RELEASE"}] == sent, commands
         # The chord goes out only after ARMED.
         assert chords == ([] if stall in {"READY", "ARMED"} else ["ctrl+v"])
     finally:
@@ -611,15 +513,7 @@ def test_helper_phase_timeouts(
 
 
 def _held_source_main(argv: list[str]) -> int:
-    """Own a multi-MIME selection; after COUNT, hold the final snapshot request.
-
-    The held request is the first send for the last-offered MIME that arrives
-    after every other offered MIME was served since COUNT, i.e. the last
-    receive of a snapshot that walks the offer list; earlier or unrelated
-    requests are served at once. stdout: OWNED once the selection is set,
-    HELD <mime> when the held request arrives, CANCELLED when replaced.
-    stdin: COUNT, RELEASE.
-    """
+    """Own an independent multi-MIME selection until another source replaces it."""
     import ctypes
 
     from kwin_mcp import clipboard as cb
@@ -711,29 +605,11 @@ def _held_source_main(argv: list[str]) -> int:
                 view = view[os.write(fd, view) :]
         os.close(fd)
 
-    counting = False
-    released = False
-    last_mime = list(offers)[-1]
-    served_since_count: set[str] = set()
-    held: list[tuple[str, int]] = []
     wl_fd = lib.wl_display_get_fd(display)
-    stdin_open = True
     while not state["cancelled"]:
         if lib.wl_display_dispatch_pending(display) < 0:
             return 2
         for mime, fd in pending:
-            if (
-                counting
-                and not released
-                and not held
-                and mime == last_mime
-                and served_since_count >= set(offers) - {last_mime}
-            ):
-                held.append((mime, fd))
-                print(f"HELD {mime}", flush=True)
-                continue
-            if counting:
-                served_since_count.add(mime)
             serve(mime, fd)
         pending.clear()
         if state["cancelled"]:
@@ -741,22 +617,9 @@ def _held_source_main(argv: list[str]) -> int:
         lib.wl_display_flush(display)
         poller = select.poll()
         poller.register(wl_fd, select.POLLIN)
-        if stdin_open:
-            poller.register(0, select.POLLIN)
-        for fd, _events in poller.poll():
-            if fd == 0:
-                line = sys.stdin.buffer.readline()
-                if not line:
-                    stdin_open = False
-                elif line.strip() == b"COUNT":
-                    counting = True
-                elif line.strip() == b"RELEASE":
-                    released = True
-                    for mime, held_fd in held:
-                        serve(mime, held_fd)
-                    held.clear()
-            elif lib.wl_display_dispatch(display) < 0:
-                return 2
+        poller.poll()
+        if lib.wl_display_dispatch(display) < 0:
+            return 2
     print("CANCELLED", flush=True)
     lib.wl_display_disconnect(display)
     return 0

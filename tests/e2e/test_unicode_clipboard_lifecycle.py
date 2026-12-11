@@ -15,7 +15,7 @@ the selected ``WAYLAND_DISPLAY``.
 
 Ordering is controlled instead of timed: tests that must observe the transient
 selection SIGSTOP KWrite, so the requested paste cannot complete, and the prior
-selection cannot come back, before the observation is done. The engine's paste
+source cannot be released before the observation is done. The engine's paste
 deadline bounds how long that hold may last.
 """
 
@@ -57,7 +57,6 @@ TRANSIENT_MIMES = {"text/plain;charset=utf-8", "text/plain", HINT_MIME}
 SECRET = "SECRET-45-한글🔑"
 PRIOR_TEXT = "PRIOR-45-유니코드-clip"
 USER_COPY = "USER-45-concurrent-copy"
-REPLACEMENT = "REPLACED-45-after-restore"
 
 
 def _png() -> bytes:
@@ -130,14 +129,8 @@ def _spawned(display: str, token: str) -> dict[int, bytes]:
     return found
 
 
-def _wait_for_sole_owner(display: str, token: str, retired: frozenset[int] = frozenset()) -> int:
-    """Exactly one spawned process may own a selection, and none of ``retired``."""
-
-    def settled() -> bool:
-        live = _spawned(display, token)
-        return len(live) == 1 and not retired & live.keys()
-
-    _wait_until(settled, "exactly one new selection owner")
+def _wait_for_sole_owner(display: str, token: str) -> int:
+    _wait_until(lambda: len(_spawned(display, token)) == 1, "exactly one selection owner")
     (pid,) = _spawned(display, token)
     return pid
 
@@ -194,12 +187,6 @@ def _seed(env: dict[str, str], data: bytes, mime: str | None = None) -> None:
     )
 
 
-def _assert_owners_released_on_replace(env: dict[str, str], display: str, token: str) -> None:
-    """Once another client copies, nothing the engine spawned may keep running."""
-    _seed(env, REPLACEMENT.encode())
-    _wait_until(lambda: not _spawned(display, token), "spawned owners to exit after a new copy")
-
-
 @contextlib.contextmanager
 def _typing(engine: AutomationEngine, text: str) -> Generator[Future[KeyboardTypeResult]]:
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -229,7 +216,7 @@ def _assert_pasted(result: KeyboardTypeResult, text: str) -> None:
 
 @contextlib.contextmanager
 def _paste_target_held(pid: int) -> Generator[None]:
-    """Freeze KWrite so its requested paste, and thus the restore, waits for the test."""
+    """Freeze KWrite so its requested paste, and thus the release, waits for the test."""
     os.kill(pid, signal.SIGSTOP)
     try:
         yield
@@ -259,7 +246,7 @@ def _wait_for_text(atspi: AtspiOracle, expected: str) -> None:
         pytest.param("image/png", _png(), id="png"),
     ],
 )
-def test_keyboard_type_method_unicode_restores_every_prior_mime_byte_for_byte(
+def test_keyboard_type_method_unicode_releases_its_source_after_paste(
     engine: AutomationEngine,
     start_session: Callable[..., SessionInfo],
     launch: Callable[..., AppLaunchResult],
@@ -269,7 +256,7 @@ def test_keyboard_type_method_unicode_restores_every_prior_mime_byte_for_byte(
     mime: str | None,
     data: bytes,
 ) -> None:
-    display, _, atspi = _start_kwrite(start_session, launch, wait_for_app, tmp_path / "restore.txt")
+    display, _, atspi = _start_kwrite(start_session, launch, wait_for_app, tmp_path / "release.txt")
     env = _tool_env(display)
     _seed(env, data, mime)
     prior = _selection(env)
@@ -279,10 +266,8 @@ def test_keyboard_type_method_unicode_restores_every_prior_mime_byte_for_byte(
     _type_unicode(engine, SECRET)
 
     _wait_for_text(atspi, SECRET)
-    assert _selection(env) == prior
-    _wait_for_sole_owner(display, token)
-    _assert_secret_not_exposed(display, token)
-    _assert_owners_released_on_replace(env, display, token)
+    assert not _offered_types(env)
+    _wait_until(lambda: not _spawned(display, token), "temporary owner to exit")
 
 
 def test_keyboard_type_method_unicode_leaves_an_empty_selection_empty(
@@ -326,8 +311,7 @@ def test_transient_offer_carries_the_secret_hint_until_the_paste(
     )
     env = _tool_env(display)
     _seed(env, PRIOR_TEXT.encode())
-    prior = _selection(env)
-    _mark_engine_calls(monkeypatch)
+    token = _mark_engine_calls(monkeypatch)
 
     with _typing(engine, SECRET) as call:
         with _paste_target_held(kwrite_pid):
@@ -337,10 +321,11 @@ def test_transient_offer_carries_the_secret_hint_until_the_paste(
             hint = _wl_paste(env, "--no-newline", "--type", HINT_MIME)
             assert (hint.returncode, hint.stdout) == (0, b"secret")
             assert not call.done()
+            _assert_secret_not_exposed(display, token)
         _assert_pasted(call.result(timeout=CALL_TIMEOUT_SECONDS), SECRET)
 
     _wait_for_text(atspi, SECRET)
-    assert _selection(env) == prior
+    assert not _offered_types(env)
 
 
 def test_user_copy_during_transient_ownership_is_never_overwritten(
@@ -364,7 +349,7 @@ def test_user_copy_during_transient_ownership_is_never_overwritten(
             owner = _wait_for_sole_owner(display, token)
             _seed(env, USER_COPY.encode())
             # The transient owner ends once it observes its source cancelled;
-            # after that nothing spawned by the call remains to restore.
+            # after that nothing spawned by the call remains to release.
             _wait_until(lambda: owner not in _spawned(display, token), "observed cancellation")
         with pytest.raises(RuntimeError) as excinfo:
             call.result(timeout=CALL_TIMEOUT_SECONDS)
@@ -375,7 +360,7 @@ def test_user_copy_during_transient_ownership_is_never_overwritten(
     assert SECRET not in _focused_text(atspi)
 
 
-def test_stalled_prior_owner_fails_before_paste_without_leaving_an_owner(
+def test_paste_does_not_read_the_stalled_prior_owner(
     engine: AutomationEngine,
     start_session: Callable[..., SessionInfo],
     launch: Callable[..., AppLaunchResult],
@@ -396,26 +381,21 @@ def test_stalled_prior_owner_fails_before_paste_without_leaving_an_owner(
         _wait_until(
             lambda: _wl_paste(env, "--no-newline").stdout == PRIOR_TEXT.encode(), "prior owner"
         )
-        prior_types = _offered_types(env)
         token = _mark_engine_calls(monkeypatch)
         owner.send_signal(signal.SIGSTOP)
         try:
-            with pytest.raises(RuntimeError) as excinfo:
-                engine.keyboard_type(SECRET, method="unicode")
-            assert str(excinfo.value) == _failed(SECRET)
-            # The compositor announces types without asking the frozen owner.
-            assert _offered_types(env) == prior_types
+            _type_unicode(engine, SECRET)
+            _wait_for_text(atspi, SECRET)
+            assert not _offered_types(env)
         finally:
             owner.send_signal(signal.SIGCONT)
-
-        assert _focused_text(atspi) == ""
-        _wait_until(lambda: not _spawned(display, token), "failed helper to exit")
+        _wait_until(lambda: not _spawned(display, token), "temporary owner to exit")
     finally:
         owner.terminate()
         owner.wait(timeout=WAIT_TIMEOUT_SECONDS)
 
 
-def test_repeated_calls_hand_the_prior_selection_to_exactly_one_owner(
+def test_repeated_calls_release_every_temporary_owner(
     engine: AutomationEngine,
     start_session: Callable[..., SessionInfo],
     launch: Callable[..., AppLaunchResult],
@@ -426,24 +406,19 @@ def test_repeated_calls_hand_the_prior_selection_to_exactly_one_owner(
     display, _, atspi = _start_kwrite(start_session, launch, wait_for_app, tmp_path / "repeat.txt")
     env = _tool_env(display)
     _seed(env, PRIOR_TEXT.encode())
-    prior = _selection(env)
     token = _mark_engine_calls(monkeypatch)
 
     typed = ""
-    retired: frozenset[int] = frozenset()
     for index in range(3):
         text = f"{SECRET}{index}"
         _type_unicode(engine, text)
         typed += text
         _wait_for_text(atspi, typed)
-        assert _selection(env) == prior
-        retired |= {_wait_for_sole_owner(display, token, retired)}
-
-    _assert_secret_not_exposed(display, token)
-    _assert_owners_released_on_replace(env, display, token)
+        assert not _offered_types(env)
+        _wait_until(lambda: not _spawned(display, token), "temporary owner to exit")
 
 
-def test_live_session_keeps_the_restored_selection_after_disconnect(
+def test_live_session_preserves_a_new_copy_after_disconnect(
     engine: AutomationEngine,
     wait_for_app: Callable[[str], ElementList],
     monkeypatch: pytest.MonkeyPatch,
@@ -462,18 +437,15 @@ def test_live_session_keeps_the_restored_selection_after_disconnect(
         wait_for_app("kwrite")
         engine.window_focus(WindowSelector(app_id="org.kde.kwrite"))
         _seed(env, PRIOR_TEXT.encode())
-        prior = _selection(env)
         token = _mark_engine_calls(monkeypatch)
 
         _type_unicode(engine, SECRET)
         _wait_for_text(atspi, SECRET)
-        assert _selection(env) == prior
+        assert not _offered_types(env)
 
+        _seed(env, USER_COPY.encode())
         stopped = engine.session_stop()
         assert stopped.render() == "Disconnected from live session.", stopped.render()
         assert live.process.poll() is None
-        # The restored selection belongs to the desktop, not to the MCP connection.
-        assert _selection(env) == prior
-        _wait_for_sole_owner(live.wayland_display, token)
-        _assert_secret_not_exposed(live.wayland_display, token)
-        _assert_owners_released_on_replace(env, live.wayland_display, token)
+        assert _wl_paste(env, "--no-newline").stdout == USER_COPY.encode()
+        _wait_until(lambda: not _spawned(live.wayland_display, token), "temporary owner to exit")
