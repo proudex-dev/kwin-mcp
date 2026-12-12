@@ -5913,12 +5913,31 @@
      "type": "array"
     },
     "keys": {
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "dispatch": {
+     "anyOf": [
+      {
+       "type": "string",
+       "enum": [
+        "superseded"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
-   "required": [
-    "keys"
-   ],
    "type": "object",
    "$defs": {
     "Point": {

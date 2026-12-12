@@ -5,7 +5,7 @@ import pytest
 from kwin_mcp import clipboard as cb
 
 
-@pytest.mark.parametrize("cleanup", [b"RELEASE", b"RESTORE", b"QUIT", b""])
+@pytest.mark.parametrize("cleanup", [b"RELEASE", b"RELEASE_CHECKED", b"RESTORE", b"QUIT", b""])
 @pytest.mark.parametrize(
     "cancelled", [False, True], ids=["cancellation-queued", "cancellation-dispatched"]
 )
@@ -47,10 +47,32 @@ def test_cleanup_preserves_new_copy(monkeypatch, cleanup, cancelled):
         ["CANCELLED"]
         if cancelled or cleanup == b"RESTORE"
         else ["RELEASED"]
-        if cleanup == b"RELEASE"
+        if cleanup in {b"RELEASE", b"RELEASE_CHECKED"}
         else []
     )
     assert events == expected
+
+
+@pytest.mark.parametrize("command", [b"CHECK", b"RELEASE_CHECKED"])
+def test_ownership_roundtrip_observes_pending_cancellation(monkeypatch, command):
+    helper = cb._ClipboardHelper(None)
+    source = cb._SourceCtx(1, {})
+    helper.phase = "own-armed"
+    helper._secret_src = source
+    helper._inbuf.extend(command + b"\n")
+    events = []
+
+    def roundtrip(_seconds):
+        helper._handle_cancelled(source)
+        return True
+
+    monkeypatch.setattr(helper, "_roundtrip", roundtrip)
+    monkeypatch.setattr(helper, "_destroy_proxy", lambda *_: None)
+    monkeypatch.setattr(helper, "_say", events.append)
+    helper._validate_headers()
+    helper._parse_commands()
+    assert events == ["CANCELLED"]
+    assert not source.alive
 
 
 def test_unconfirmed_set_does_not_attempt_restoring(monkeypatch):

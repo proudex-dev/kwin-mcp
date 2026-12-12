@@ -38,6 +38,7 @@ from kwin_mcp.input import (
     finger_offsets,
     modifier_keycodes,
     text_keycodes,
+    watch_paste_input,
 )
 from kwin_mcp.models import (
     ANY_ELEMENT,
@@ -1506,6 +1507,23 @@ class AutomationEngine:
             }
         )
 
+    def _element_text(self, fields: dict[str, Any]) -> dict[str, Any]:
+        try:
+            self._require_control()
+        except RuntimeError:
+            return {"dispatch": "rejected"}
+        seconds = min(15, fields["deadline"] - time.monotonic())
+        if seconds <= 0:
+            return {"dispatch": "rejected"}
+        try:
+            return self._atspi_result(
+                self._run_atspi("edit_text", retry=False, timeout_s=seconds, **fields)
+            )
+        except _AtspiRequestNotSentError:
+            return {"dispatch": "rejected"}
+        except Exception:
+            return {"dispatch": "unknown"}
+
     def element_act(
         self, element: ElementAddress, action: str | Sequence[str], capture: Capture | None = None
     ) -> ElementActResult:
@@ -2169,6 +2187,56 @@ class AutomationEngine:
         )
 
     # ── Keyboard ──────────────────────────────────────────────────────────
+
+    def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
+        chord = fields["keys"]
+        deadline = fields["deadline"]
+
+        def window_is_focused() -> bool:
+            reply = self._run_kwin_query({"op": "window_snapshot"})
+            view = reply["result"] if reply["ok"] else {}
+            return (view.get("current"), view.get("active")) == (
+                fields["workspace"],
+                fields["window_id"],
+            )
+
+        def focus_ref(ref: str | None) -> str | None:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                return None
+            return self._atspi_result(
+                self._run_atspi(
+                    "paste_focus",
+                    retry=False,
+                    timeout_s=min(2, seconds),
+                    window_id=fields["window_id"],
+                    ref=ref,
+                )
+            )
+
+        try:
+            with watch_paste_input(Path(fields["input_dir"])) as unchanged:
+                inp, _warnings = self._input_prologue()
+                inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
+                if time.monotonic() >= deadline or not window_is_focused():
+                    return {"dispatch": "rejected"}
+                ref = focus_ref(fields.get("ref"))
+                if not ref or not unchanged():
+                    return {"dispatch": "rejected"}
+                env = self._session_env()
+
+                def target_unchanged() -> bool:
+                    return window_is_focused() and focus_ref(ref) == ref
+
+                try:
+                    dispatch = inp.paste_offer(
+                        fields["text"], env, chord, deadline, target_unchanged, unchanged
+                    )
+                except Exception:
+                    dispatch = "unknown"
+                return {"dispatch": dispatch}
+        except Exception:
+            return {"dispatch": "rejected"}
 
     def keyboard_press(self, keys: KeyChord, capture: Capture | None = None) -> KeyboardPressResult:
         """Press and release one key or chord, e.g. "Return" or "ctrl+shift+t"."""
