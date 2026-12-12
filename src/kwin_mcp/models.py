@@ -967,9 +967,14 @@ class KeyboardPressResult(ActionResult):
     """Result of keyboard_press."""
 
     tool: str = "keyboard_press"
-    keys: KeyChord
+    keys: KeyChord | None = None
+    dispatch: Literal["superseded"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def summary(self) -> str:
+        if self.dispatch == "superseded":
+            return "superseded"
         return f"Pressed: {self.keys}"
 
 
