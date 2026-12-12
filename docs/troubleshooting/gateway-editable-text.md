@@ -10,7 +10,15 @@ focus, access the system clipboard, inject keys, or return password values.
 Use workstation-mcp to obtain task binding, receipts and shared-seat
 coordination. An uncertain mutation must not be retried automatically.
 
-The private `paste_key` companion checks the current workspace and exact
-active KWin window immediately before dispatching one of two paste chords.
-It does not own the clipboard or obtain visible input consent; the gateway
-must do both. A compositor focus change can still race EIS delivery.
+The private `paste_key` companion owns the temporary clipboard offer. After
+confirming ownership, it re-verifies the exact window and bound accessible
+field before pressing Ctrl and again immediately before V. Lost ownership
+or a changed target after V makes the outcome uncertain. The gateway obtains
+visible input consent. A compositor focus change can still race EIS delivery.
+
+Coordinated calls carry the backend generation and a monotonic transaction
+token. The private `input_fence` no-op records a higher token even when the
+tool thread is busy. An old call cannot press another key and releases any
+keys it already pressed. The recovery acknowledgment can also wait for the
+tool thread to drain. Requests addressed to a previous backend generation
+are rejected before dispatch, including after a restart.

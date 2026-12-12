@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -188,10 +189,13 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
         if disturbance == "none"
         else [(ctrl, 1), (ctrl, 0)]
     )
-    assert keys == ([] if disturbance == "window" else expected)
+    assert keys == ([] if disturbance in {"window", "field"} else expected)
 
 
-@pytest.mark.parametrize("cancellation", ["before_v", "after_v", "after_transfer", "none"])
+@pytest.mark.parametrize(
+    "cancellation",
+    ["before_v", "after_v", "after_transfer", "focus_during_ownership", "focus_after_v", "none"],
+)
 def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
     keys = []
     ctrl, vee = inputs.chord_keycodes("ctrl+v")
@@ -202,9 +206,17 @@ def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
         events += ["OWNED"]
         events += ["CANCELLED"] if cancellation == "after_v" else ["TRANSFERRED"]
     responses = iter(events)
+    focused = True
 
     def next_event(_seconds):
+        nonlocal focused
         event = next(responses)
+        if cancellation == "focus_during_ownership" and event == "OWNED" and keys:
+            assert keys == [(ctrl, 1)]
+            focused = False
+        if cancellation == "focus_after_v" and event == "TRANSFERRED":
+            assert (vee, 1) in keys
+            focused = False
         if event == "CANCELLED":
             assert (vee, 1) in keys if cancellation == "after_v" else (vee, 1) not in keys
         return event
@@ -212,7 +224,7 @@ def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
     helper = SimpleNamespace(
         send=lambda _cmd, _deadline: True,
         next_event=next_event,
-        release=lambda **options: options.get("require_owned") and cancellation == "none",
+        release=lambda **options: options.get("require_owned") and cancellation != "after_transfer",
     )
     original = inputs._ClipboardHelper
     helper.owns_selection = lambda deadline: original.owns_selection(helper, deadline)
@@ -224,11 +236,78 @@ def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
         keyboard_key=lambda code, state: keys.append((code, state)),
     )
     dispatch = inp.paste_offer(
-        "fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: True, lambda: True
+        "fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: focused, lambda: True
     )
-    assert dispatch == {"before_v": "rejected", "none": "confirmed"}.get(cancellation, "uncertain")
+    rejected = cancellation in {"before_v", "focus_during_ownership"}
+    assert dispatch == (
+        "rejected" if rejected else "confirmed" if cancellation == "none" else "uncertain"
+    )
     assert keys == (
-        [(ctrl, 1), (ctrl, 0)]
-        if cancellation == "before_v"
-        else [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
+        [(ctrl, 1), (ctrl, 0)] if rejected else [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
     )
+
+
+@pytest.mark.parametrize("paused", ["before_ctrl", "before_v"])
+def test_fence_advance_supersedes_an_in_flight_paste_and_restart_rejects_it(monkeypatch, paused):
+    engine = AutomationEngine()
+    server = build_server(engine=engine)
+    entered = threading.Event()
+    resume = threading.Event()
+    keys = []
+    inp = object.__new__(inputs.InputBackend)
+    inp._client = SimpleNamespace(
+        _live_device=lambda _role: 1,
+        _emit_key=lambda _device, code, state: keys.append((code, state)),
+        keyboard_key=lambda code, state: keys.append((code, state)),
+    )
+    ctrl, _vee = inputs.chord_keycodes("ctrl+v")
+
+    def guard():
+        if bool(keys) == (paused == "before_v"):
+            entered.set()
+            assert resume.wait(3)
+        return True
+
+    def paste_key(fields):
+        return {"dispatch": inp.guarded_paste_key(fields["keys"], fields["deadline"], guard)}
+
+    monkeypatch.setattr(engine, "_paste_key", paste_key)
+
+    async def exercise():
+        info = await server.call_tool("input_fence", {})
+        generation = info.structured_content["generation"]
+        binding = {"generation": generation, "token": "1"}
+        fields = {
+            "keys": "ctrl+v",
+            "workspace": "desk",
+            "window_id": "exact",
+            "text": "fixture",
+            "deadline": time.monotonic() + 5,
+            "input_dir": "/fixture",
+            "input_fence": binding,
+        }
+        original = asyncio.create_task(server.call_tool("paste_key", fields))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            advanced = await server.call_tool("input_fence", {**binding, "token": "2"})
+            assert advanced.structured_content == {**binding, "token": "2"}
+        finally:
+            resume.set()
+        assert (await original).structured_content == {"dispatch": "superseded"}
+        assert keys == ([(ctrl, 1), (ctrl, 0)] if paused == "before_v" else [])
+        keys.clear()
+        assert (await server.call_tool("paste_key", fields)).structured_content == {
+            "dispatch": "superseded"
+        }
+        restarted = build_server(engine=engine)
+        assert (await restarted.call_tool("paste_key", fields)).structured_content == {
+            "dispatch": "superseded"
+        }
+        replacement = await restarted.call_tool(
+            "input_fence", {**binding, "token": "3", "drain": True}
+        )
+        assert set(replacement.structured_content) == {"generation"}
+        assert replacement.structured_content["generation"] != generation
+        assert keys == []
+
+    asyncio.run(exercise())

@@ -34,6 +34,7 @@ from kwin_mcp import progress
 
 # Protocol constants only; importing the helper module loads no C library.
 from kwin_mcp.clipboard import MAX_COPY_BYTES, READY_BUDGET_S, RELEASE_ROUNDTRIP_S
+from kwin_mcp.input_fence import SupersededError, key_fence
 from kwin_mcp.models import HeldInput, TypeRoute, count
 
 if TYPE_CHECKING:
@@ -1004,7 +1005,8 @@ class EISClient:
     def keyboard_key(self, keycode: int, state: int) -> None:
         """Press/release a key (evdev keycode)."""
         device = self._live_device("keyboard")
-        self._emit_key(device, keycode, state)
+        with key_fence() if state == _PRESSED else contextlib.nullcontext():
+            self._emit_key(device, keycode, state)
 
     def _emit_key(self, device: int, keycode: int, state: int) -> None:
         _get_libei().ei_device_keyboard_key(device, keycode, state)
@@ -1885,32 +1887,40 @@ class InputBackend:
                 time.sleep(0.01)
                 self._client.keyboard_key(mod, _RELEASED)
 
-    def guarded_paste_key(self, key: str, deadline: float, before_key: Callable[[], bool]) -> str:
+    def guarded_paste_key(
+        self,
+        key: str,
+        deadline: float,
+        target_unchanged: Callable[[], bool],
+        owns_selection: Callable[[], bool] | None = None,
+    ) -> str:
         """Reject before the paste key if its guards or budget no longer hold."""
         *modifiers, keycode = chord_keycodes(key)
         pressed: list[int] = []
         dispatched = False
+        result = "confirmed"
         try:
-            for modifier in modifiers:
-                if time.monotonic() >= deadline:
-                    return "rejected"
+            for code in (*modifiers, keycode):
                 device = self._client._live_device("keyboard")
-                if time.monotonic() >= deadline:
+                if code == keycode and owns_selection is not None and not owns_selection():
                     return "rejected"
-                pressed.append(modifier)
-                self._client._emit_key(device, modifier, _PRESSED)
-                time.sleep(0.01)
-            if time.monotonic() >= deadline:
-                return "rejected"
-            device = self._client._live_device("keyboard")
-            if time.monotonic() >= deadline or not before_key() or time.monotonic() >= deadline:
-                return "rejected"
-            dispatched = True
-            pressed.append(keycode)
-            self._client._emit_key(device, keycode, _PRESSED)
-            return "confirmed" if time.monotonic() < deadline else "unknown"
+                with key_fence():
+                    if time.monotonic() >= deadline:
+                        return "rejected"
+                if not target_unchanged():
+                    return "rejected"
+                with key_fence():
+                    if time.monotonic() >= deadline:
+                        return "rejected"
+                    pressed.append(code)
+                    dispatched = code == keycode
+                    self._client._emit_key(device, code, _PRESSED)
+                if not dispatched:
+                    time.sleep(0.01)
+        except SupersededError:
+            return "superseded"
         except Exception:
-            return "unknown" if dispatched else "rejected"
+            result = "uncertain" if dispatched else "rejected"
         finally:
             release_failed = False
             for code in reversed(pressed):
@@ -1919,8 +1929,10 @@ class InputBackend:
                 except Exception:
                     release_failed = True
             if release_failed:
-                msg = "Paste chord cleanup failed"
-                raise RuntimeError(msg)
+                if not dispatched:
+                    raise RuntimeError("Paste chord cleanup failed")
+                result = "uncertain"
+        return result if time.monotonic() < deadline or not dispatched else "uncertain"
 
     def paste_offer(
         self,
@@ -1953,21 +1965,34 @@ class InputBackend:
                 return "rejected"
             if helper.next_event(armed - time.monotonic()) != "ARMED":
                 return "rejected"
-            if not helper.owns_selection(deadline) or not input_unchanged():
+            if not helper.owns_selection(deadline):
                 return "rejected"
 
-            def before_key() -> bool:
-                return target_unchanged() and helper.owns_selection(deadline) and input_unchanged()
+            def target_is_current() -> bool:
+                return input_unchanged() and target_unchanged()
 
-            dispatch = self.guarded_paste_key(chord, deadline, before_key)
+            dispatch = self.guarded_paste_key(
+                chord, deadline, target_is_current, lambda: helper.owns_selection(deadline)
+            )
             if dispatch != "confirmed":
                 return dispatch
-            transfer_s = min(_CLIPBOARD_TRANSFER_TIMEOUT, deadline - time.monotonic())
-            if helper.next_event(transfer_s) != "TRANSFERRED":
+            try:
+                transfer_s = min(_CLIPBOARD_TRANSFER_TIMEOUT, deadline - time.monotonic())
+                if helper.next_event(transfer_s) != "TRANSFERRED":
+                    return "uncertain"
+                if not target_is_current() or not helper.release(require_owned=True, reap=True):
+                    return "uncertain"
+                if not target_is_current():
+                    return "uncertain"
+                with key_fence():
+                    if time.monotonic() >= deadline:
+                        return "uncertain"
+            except Exception:
                 return "uncertain"
-            return "confirmed" if helper.release(require_owned=True, reap=True) else "uncertain"
+            return "confirmed"
         finally:
-            helper.release(reap=True)
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                helper.release(reap=True)
 
     def keyboard_key_down(self, key: str) -> bool:
         """Press (and hold) the keys of a chord that kwin-mcp does not hold yet.

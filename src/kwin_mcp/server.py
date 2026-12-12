@@ -85,6 +85,8 @@ from kwin_mcp.core import (
 )
 from kwin_mcp.editable_text import MAX_BYTES as EDIT_TEXT_MAX_BYTES
 from kwin_mcp.input import abort_waits
+from kwin_mcp.input_fence import InputFence, SupersededError, key_fence
+from kwin_mcp.input_fence import active as active_fence
 from kwin_mcp.models import (
     ANY_ELEMENT,
     DEFAULT_ELEMENT_QUERY_MAX_BYTES,
@@ -452,6 +454,10 @@ class _ToolThreadError(Exception):
     """A callable dispatched to the tool thread failed; the message is its text."""
 
 
+class _ToolThreadSupersededError(_ToolThreadError):
+    pass
+
+
 async def _on_tool_thread[T](fn: Callable[[], T]) -> T:
     """Run ``fn`` on the tool thread unless shutdown has begun; re-raise failures as text.
 
@@ -460,20 +466,29 @@ async def _on_tool_thread[T](fn: Callable[[], T]) -> T:
     before the response goes out.
     """
 
-    def run() -> tuple[bool, T | None, str]:
+    fence = active_fence.get()
+
+    def run() -> tuple[type[_ToolThreadError] | None, T | None, str]:
         if _shutdown.is_set():
-            return False, None, _SHUTDOWN_TEXT
+            return _ToolThreadError, None, _SHUTDOWN_TEXT
+        binding = active_fence.set(fence)
         try:
             # Counted on the tool thread itself: a request whose await was cancelled
             # leaves its body running here, and it must still keep --idle-exit off.
             with _activity.busy():
-                return True, fn(), ""
+                with key_fence():
+                    pass
+                return None, fn(), ""
+        except SupersededError:
+            return _ToolThreadSupersededError, None, "superseded"
         except Exception as exc:
-            return False, None, str(exc)
+            return _ToolThreadError, None, str(exc)
+        finally:
+            active_fence.reset(binding)
 
-    ok, value, error = await asyncio.wrap_future(_tool_executor.submit(run))
-    if not ok:
-        raise _ToolThreadError(error)
+    failure, value, error = await asyncio.wrap_future(_tool_executor.submit(run))
+    if failure is not None:
+        raise failure(error)
     return typing.cast("T", value)
 
 
@@ -1674,12 +1689,31 @@ def _invalid_json_hint(arguments: dict[str, Any], schema: _Schema | None) -> str
     return None
 
 
+def _fence_fields(arguments: Any) -> tuple[str, int]:
+    if isinstance(arguments, dict) and set(arguments) == {"generation", "token"}:
+        generation, token = arguments["generation"], arguments["token"]
+        if (
+            isinstance(generation, str)
+            and isinstance(token, str)
+            and re.fullmatch(r"[1-9][0-9]{0,19}", token)
+        ):
+            return generation, int(token)
+    raise ToolError("Invalid input fence")
+
+
+def _input_receipt(fields: dict[str, str]) -> CallToolResult:
+    return CallToolResult(
+        content=[TextContent(text=fields.get("dispatch", "input fence"))], structured_content=fields
+    )
+
+
 class KwinServer(MCPServer[dict[str, Any]]):
     """The kwin-mcp MCP server: 29 static tools over one ``AutomationEngine``."""
 
     def __init__(self, engine: AutomationEngine, flags: ServerFlags) -> None:
         self.engine = engine
         self.flags = flags
+        self._input_fence = InputFence()
         tools = [self._build_tool(spec) for spec in _TOOL_SPECS]
         self._raw_schemas: dict[str, _Schema] = {tool.name: tool.parameters for tool in tools}
         self._properties: dict[str, list[str]] = {
@@ -1816,6 +1850,8 @@ class KwinServer(MCPServer[dict[str, Any]]):
         # request once its response is written. The gate is closed, so no appends race.
         await asyncio.gather(*map(asyncio.wrap_future, sent), return_exceptions=True)
         if outcome is None:
+            if isinstance(failure, _ToolThreadSupersededError):
+                return _input_receipt({"dispatch": "superseded"})
             raise ToolError(str(failure)) from None
         return CallToolResult(
             content=[
@@ -1861,9 +1897,42 @@ class KwinServer(MCPServer[dict[str, Any]]):
         """
         try:
             with _activity.busy():
-                return await self._call_tool(name, arguments, context)
+                if name == "input_fence":
+                    return await self._advance_input_fence(arguments)
+                if "input_fence" not in arguments and name != "paste_key":
+                    return await self._call_tool(name, arguments, context)
+                fields = dict(arguments)
+                generation, token = _fence_fields(fields.pop("input_fence", None))
+                try:
+                    self._input_fence.advance(generation, token)
+                except SupersededError:
+                    return _input_receipt({"dispatch": "superseded"})
+                binding = active_fence.set((self._input_fence, token))
+                try:
+                    return await self._call_tool(name, fields, context)
+                finally:
+                    active_fence.reset(binding)
         except IdleClosedError as exc:
             raise ToolError(str(exc)) from None
+
+    async def _advance_input_fence(self, arguments: dict[str, Any]) -> CallToolResult:
+        generation = self._input_fence.generation
+        if not arguments:
+            return _input_receipt({"generation": generation})
+        fields = dict(arguments)
+        drain = fields.pop("drain", False)
+        if type(drain) is not bool:
+            raise ToolError("Invalid input fence")
+        expected, token = _fence_fields(fields)
+        if expected != generation:
+            return _input_receipt({"generation": generation})
+        try:
+            self._input_fence.advance(expected, token)
+        except SupersededError:
+            return _input_receipt({"generation": generation, "dispatch": "superseded"})
+        if drain:
+            await _on_tool_thread(lambda: None)
+        return _input_receipt({"generation": generation, "token": str(token)})
 
     async def _call_tool(
         self,
@@ -1875,9 +1944,6 @@ class KwinServer(MCPServer[dict[str, Any]]):
             return await self._element_text(arguments)
         if name == "paste_key":
             return await self._paste_key(arguments)
-        if name == "input_barrier" and not arguments:
-            result = await _on_tool_thread(lambda: {"idle": True})
-            return CallToolResult(content=[TextContent(text="idle")], structured_content=result)
         removed = removed_tool_text(name)
         if removed is not None:
             raise ToolError(removed)
@@ -1918,6 +1984,8 @@ class KwinServer(MCPServer[dict[str, Any]]):
                 result = await _on_tool_thread(lambda: self.engine._element_text(arguments))
         except UnicodeError:
             pass
+        except _ToolThreadSupersededError:
+            result = {"dispatch": "superseded"}
         except _ToolThreadError:
             result = {"dispatch": "unknown"}
         return CallToolResult(
@@ -1943,6 +2011,8 @@ class KwinServer(MCPServer[dict[str, Any]]):
         ):
             try:
                 result = await _on_tool_thread(lambda: self.engine._paste_key(arguments))
+            except _ToolThreadSupersededError:
+                result = {"dispatch": "superseded"}
             except _ToolThreadError:
                 result = {"dispatch": "unknown"}
         return CallToolResult(
