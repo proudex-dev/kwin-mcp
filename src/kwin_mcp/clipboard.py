@@ -22,11 +22,17 @@ stdin command protocol (binary-safe framing):
     ARM\\n
         Reply ARMED and count the first fully written text send as
         TRANSFERRED. Hint sends and failed sends never count.
+    CHECK\\n
+        Roundtrip with the compositor and reply OWNED only if the armed
+        source is still current. CANCELLED takes precedence over OWNED.
     RELEASE\\n
         Destroy our temporary source, confirm with a roundtrip, reply
         RELEASED and exit. An already observed replacement emits CANCELLED
         and exits. Legacy RESTORE requests release the source too and use
         CANCELLED as the completion reply for older clients.
+    RELEASE_CHECKED\\n
+        Check ownership with a roundtrip before destroying the source;
+        never report RELEASED if cancellation was observed instead.
     QUIT\\n
         Exit and release any temporary source. EOF, timeout, signal, and
         terminal errors also release it.
@@ -540,7 +546,7 @@ class _ClipboardHelper:
                 elif n > MAX_COPY_BYTES:
                     self._protocol_error("copy length out of bounds")
                 return  # a valid COPY header is followed by payload, not lines
-            if cmd not in (b"ARM", b"RELEASE", b"RESTORE", b"QUIT"):
+            if cmd not in (b"ARM", b"CHECK", b"RELEASE", b"RELEASE_CHECKED", b"RESTORE", b"QUIT"):
                 self._protocol_error("unknown command")
                 return
 
@@ -860,10 +866,16 @@ class _ClipboardHelper:
         else:
             self._fail("cannot arm now")
 
-    def _cmd_release(self, event: str) -> None:
+    def _cmd_release(self, event: str, *, check: bool = False) -> None:
         if self._secret_src is None:
             self._fail("nothing to release")
             return
+        if check:
+            if not self._roundtrip(ROUNDTRIP_DEADLINE_S):
+                self._fail("ownership roundtrip timed out")
+                return
+            if self._secret_src is None:
+                return
         # Retire this source only. An unconditional set_selection (even
         # with NULL) could replace a newer copy whose cancellation is queued.
         self._retire(self._secret_src)
@@ -879,6 +891,14 @@ class _ClipboardHelper:
             self._fail("source release roundtrip timed out")
             self._exit_code = 2
 
+    def _cmd_check(self) -> None:
+        if self.phase != "own-armed" or self._secret_src is None:
+            self._fail("no armed source")
+        elif not self._roundtrip(ROUNDTRIP_DEADLINE_S):
+            self._fail("ownership roundtrip timed out")
+        elif self._secret_src is not None:
+            self._say("OWNED")
+
     def _parse_commands(self) -> None:
         while True:
             if self._pending_copy_len is not None:
@@ -892,7 +912,7 @@ class _ClipboardHelper:
                 self._pending_copy_len = None
                 self._cmd_copy(payload)
                 continue
-            if self._protocol_failed:
+            if self._protocol_failed or self._done:
                 return  # after a protocol error nothing more is interpreted
             idx = self._inbuf.find(b"\n", 0, MAX_HEADER_BYTES + 1)
             if idx < 0:
@@ -917,8 +937,13 @@ class _ClipboardHelper:
                 self._pending_copy_len = n
             elif cmd == b"ARM":
                 self._cmd_arm()
-            elif cmd in (b"RELEASE", b"RESTORE"):
-                self._cmd_release("RELEASED" if cmd == b"RELEASE" else "CANCELLED")
+            elif cmd == b"CHECK":
+                self._cmd_check()
+            elif cmd in (b"RELEASE", b"RELEASE_CHECKED", b"RESTORE"):
+                self._cmd_release(
+                    "CANCELLED" if cmd == b"RESTORE" else "RELEASED",
+                    check=cmd == b"RELEASE_CHECKED",
+                )
                 if self._done:
                     return
             elif cmd == b"QUIT":

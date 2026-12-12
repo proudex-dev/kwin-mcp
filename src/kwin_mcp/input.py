@@ -17,6 +17,8 @@ import difflib
 import os
 import select
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -36,6 +38,7 @@ from kwin_mcp.models import HeldInput, TypeRoute, count
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
+    from pathlib import Path
 
 # Longest uninterrupted sleep while holding a button or touch point, so a
 # long-press can report progress; the total hold duration is unchanged.
@@ -1001,6 +1004,9 @@ class EISClient:
     def keyboard_key(self, keycode: int, state: int) -> None:
         """Press/release a key (evdev keycode)."""
         device = self._live_device("keyboard")
+        self._emit_key(device, keycode, state)
+
+    def _emit_key(self, device: int, keycode: int, state: int) -> None:
         _get_libei().ei_device_keyboard_key(device, keycode, state)
         _get_libei().ei_device_frame(device, self._now_us())
         self._flush()
@@ -1107,7 +1113,10 @@ _CLIPBOARD_READY_TIMEOUT = READY_BUDGET_S + _CLIPBOARD_MARGIN
 _CLIPBOARD_ARM_TIMEOUT = 2.0
 _CLIPBOARD_TRANSFER_TIMEOUT = 4.0
 _CLIPBOARD_RELEASE_TIMEOUT = RELEASE_ROUNDTRIP_S + _CLIPBOARD_MARGIN
-_CLIPBOARD_EVENTS = frozenset({"READY", "ARMED", "TRANSFERRED", "CANCELLED", "RELEASED", "ERR"})
+_CLIPBOARD_EVENTS = frozenset(
+    {"READY", "ARMED", "OWNED", "TRANSFERRED", "CANCELLED", "RELEASED", "ERR"}
+)
+_INPUT_EVENT = struct.Struct("@llHHi")
 
 # Paste chord selection. GUI toolkits paste on Ctrl+V and ignore it otherwise,
 # but a terminal that does not bind the sent chord forwards it to the pty as ^V
@@ -1182,6 +1191,7 @@ class _ClipboardHelper:
         self._owns_text = False
         # RELEASED and CANCELLED confirm the temporary source is gone.
         self._settled = False
+        self._closed = False
         if self._proc.stdin is not None:
             # Writes go through send(), bounded by the caller's deadline.
             os.set_blocking(self._proc.stdin.fileno(), False)
@@ -1250,13 +1260,17 @@ class _ClipboardHelper:
         line, self._buffer = self._buffer.split(b"\n", 1)
         return line.decode("ascii", errors="replace").strip()
 
-    def release(self) -> bool:
+    def release(self, *, require_owned: bool = False, reap: bool = False) -> bool:
         """Release the temporary source and report whether cleanup was confirmed."""
+        if self._closed:
+            return False
+        self._closed = True
+        event = None
         if self._owns_text:
             deadline = time.monotonic() + _CLIPBOARD_RELEASE_TIMEOUT
             # A failed send may mean the helper already exited after
             # CANCELLED; still read what it reported before judging.
-            self.send(b"RELEASE\n", deadline)
+            self.send(b"RELEASE_CHECKED\n" if require_owned else b"RELEASE\n", deadline)
             while self._owns_text:
                 event = self.next_event(max(0.0, deadline - time.monotonic()))
                 if event is None or event == "ERR":
@@ -1267,8 +1281,62 @@ class _ClipboardHelper:
             if pipe is not None:
                 with contextlib.suppress(OSError):
                     pipe.close()
-        threading.Thread(target=self._proc.wait, daemon=True).start()
-        return settled
+        if reap:
+            try:
+                self._proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=1)
+        else:
+            threading.Thread(target=self._proc.wait, daemon=True).start()
+        return event == "RELEASED" if require_owned else settled
+
+    def owns_selection(self, deadline: float) -> bool:
+        deadline = min(deadline, time.monotonic() + _CLIPBOARD_ARM_TIMEOUT)
+        if not self.send(b"CHECK\n", deadline):
+            return False
+        while time.monotonic() < deadline:
+            event = self.next_event(deadline - time.monotonic())
+            if event != "TRANSFERRED":
+                return event == "OWNED"
+        return False
+
+
+@contextlib.contextmanager
+def watch_paste_input(root: Path):
+    """Watch physical input during the offer; injected EIS events do not use evdev."""
+    with contextlib.ExitStack() as stack:
+        devices = []
+        paths = set(root.glob("event*"))
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError:
+                continue
+            stack.callback(os.close, fd)
+            if stat.S_ISCHR(os.fstat(fd).st_mode):
+                devices.append(fd)
+
+        def unchanged() -> bool:
+            if not devices or set(root.glob("event*")) != paths:
+                return False
+            for fd in devices:
+                try:
+                    data = os.read(fd, _INPUT_EVENT.size * 64)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return False
+                if not data or len(data) == _INPUT_EVENT.size * 64:
+                    return False
+                if any(
+                    kind == 1 or (kind == 2 and code in {6, 8, 11, 12}) or (kind, code) == (0, 3)
+                    for _, _, kind, code, _ in _INPUT_EVENT.iter_unpack(data)
+                ):
+                    return False
+            return True
+
+        yield unchanged
 
 
 def _is_are(count: int) -> str:
@@ -1816,6 +1884,90 @@ class InputBackend:
             for mod in reversed(pressed):
                 time.sleep(0.01)
                 self._client.keyboard_key(mod, _RELEASED)
+
+    def guarded_paste_key(self, key: str, deadline: float, before_key: Callable[[], bool]) -> str:
+        """Reject before the paste key if its guards or budget no longer hold."""
+        *modifiers, keycode = chord_keycodes(key)
+        pressed: list[int] = []
+        dispatched = False
+        try:
+            for modifier in modifiers:
+                if time.monotonic() >= deadline:
+                    return "rejected"
+                device = self._client._live_device("keyboard")
+                if time.monotonic() >= deadline:
+                    return "rejected"
+                pressed.append(modifier)
+                self._client._emit_key(device, modifier, _PRESSED)
+                time.sleep(0.01)
+            if time.monotonic() >= deadline:
+                return "rejected"
+            device = self._client._live_device("keyboard")
+            if time.monotonic() >= deadline or not before_key() or time.monotonic() >= deadline:
+                return "rejected"
+            dispatched = True
+            pressed.append(keycode)
+            self._client._emit_key(device, keycode, _PRESSED)
+            return "confirmed" if time.monotonic() < deadline else "unknown"
+        except Exception:
+            return "unknown" if dispatched else "rejected"
+        finally:
+            release_failed = False
+            for code in reversed(pressed):
+                try:
+                    self._client.keyboard_key(code, _RELEASED)
+                except Exception:
+                    release_failed = True
+            if release_failed:
+                msg = "Paste chord cleanup failed"
+                raise RuntimeError(msg)
+
+    def paste_offer(
+        self,
+        text: str,
+        env: dict[str, str],
+        chord: str,
+        deadline: float,
+        target_unchanged: Callable[[], bool],
+        input_unchanged: Callable[[], bool],
+    ) -> str:
+        """Own the offer, check it at dispatch, and never confirm a cancelled source."""
+        try:
+            payload = text.encode()
+        except UnicodeError:
+            return "rejected"
+        if len(payload) > MAX_COPY_BYTES or time.monotonic() >= deadline:
+            return "rejected"
+        try:
+            helper = _ClipboardHelper(env)
+        except OSError:
+            return "rejected"
+        try:
+            ready = min(deadline, time.monotonic() + _CLIPBOARD_READY_TIMEOUT)
+            if not helper.send(b"COPY %d\n" % len(payload) + payload, ready):
+                return "rejected"
+            if helper.next_event(ready - time.monotonic()) != "READY":
+                return "rejected"
+            armed = min(deadline, time.monotonic() + _CLIPBOARD_ARM_TIMEOUT)
+            if not helper.send(b"ARM\n", armed):
+                return "rejected"
+            if helper.next_event(armed - time.monotonic()) != "ARMED":
+                return "rejected"
+            if not helper.owns_selection(deadline) or not input_unchanged():
+                return "rejected"
+
+            def before_key() -> bool:
+                return target_unchanged() and helper.owns_selection(deadline) and input_unchanged()
+
+            dispatch = self.guarded_paste_key(chord, deadline, before_key)
+            if dispatch != "confirmed":
+                return dispatch
+            transfer_s = min(_CLIPBOARD_TRANSFER_TIMEOUT, deadline - time.monotonic())
+            if helper.next_event(transfer_s) != "TRANSFERRED":
+                return "uncertain"
+            return "confirmed" if helper.release(require_owned=True, reap=True) else "uncertain"
+        finally:
+            helper.release(reap=True)
 
     def keyboard_key_down(self, key: str) -> bool:
         """Press (and hold) the keys of a chord that kwin-mcp does not hold yet.

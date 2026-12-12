@@ -313,7 +313,7 @@ class _WalkLimits:
     max_depth: int | None = None
     max_nodes: int = DEFAULT_MAX_NODES
     time_budget_s: float = _WALK_TIME_BUDGET_S
-    text_max_chars: int = _MAX_TEXT_CHARS
+    text_max_chars: int | None = _MAX_TEXT_CHARS
     windows: frozenset[str] | None = None
     visited: int = 0
     truncated: str = ""
@@ -1881,6 +1881,11 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     if op == "resolve":
         return {"ok": True, "result": resolve_refs([str(ref) for ref in request.get("refs", [])])}
 
+    if op == "paste_focus":
+        from kwin_mcp.editable_text import paste_focus
+
+        return {"ok": True, "result": paste_focus(request)}
+
     if op == "edit_text":
         from kwin_mcp.editable_text import edit
 
@@ -1967,7 +1972,7 @@ def _serve(generation: int) -> None:
 # The worker's event listener; kept referenced so it stays registered.
 _LISTENERS: list[Any] = []
 # Requests that read the AT-SPI tree; the first one subscribes to popup events.
-_ATSPI_OPS = frozenset({"query", "wait", "resolve", "action", "edit_text"})
+_ATSPI_OPS = frozenset({"query", "wait", "resolve", "action", "edit_text", "paste_focus"})
 _SUBSCRIBE_TRIED: list[bool] = []
 
 

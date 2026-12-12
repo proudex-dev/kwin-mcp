@@ -1,10 +1,12 @@
 import asyncio
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from kwin_mcp import accessibility
+from kwin_mcp import input as inputs
 from kwin_mcp.core import AutomationEngine
 from kwin_mcp.editable_text import edit
 from kwin_mcp.server import build_server
@@ -119,26 +121,114 @@ def test_gateway_extension_routes_structured_result_without_publishing_tool(monk
     assert "element_text" not in {tool.name for tool in tools}
 
 
-def test_paste_key_checks_actual_focus_and_deadline(monkeypatch):
+@pytest.mark.parametrize("disturbance", ["none", "window", "deadline", "field"])
+def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     engine = AutomationEngine()
     keys = []
-    inp = SimpleNamespace(check_not_held=lambda *_args, **_kwargs: None, keyboard_key=keys.append)
+    now = 100.0
+    first_focus = True
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def focus(op, **fields):
+        nonlocal first_focus
+        assert op == "paste_focus" and fields["window_id"] == "exact" and fields["ref"] == "e1.1"
+        result = "e1.1" if first_focus or disturbance != "field" else None
+        first_focus = False
+        return {"result": result}
+
+    monkeypatch.setattr(inputs.time, "monotonic", lambda: now)
+    monkeypatch.setattr(inputs.time, "sleep", sleep)
+    inp = object.__new__(inputs.InputBackend)
+    inp._client = SimpleNamespace(
+        _live_device=lambda _role: 1,
+        _emit_key=lambda _device, code, state: keys.append((code, state)),
+        keyboard_key=lambda code, state: keys.append((code, state)),
+    )
+    monkeypatch.setattr(inp, "check_not_held", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        inp,
+        "paste_offer",
+        lambda _text, _env, key, deadline, guard, _input: inp.guarded_paste_key(
+            key, deadline, guard
+        ),
+    )
     monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
+    monkeypatch.setattr(engine, "_session_env", dict)
+    monkeypatch.setattr(engine, "_run_atspi", focus)
+    monkeypatch.setattr("kwin_mcp.core.watch_paste_input", lambda _root: nullcontext(lambda: True))
     monkeypatch.setattr(
         engine,
         "_run_kwin_query",
         lambda _request: {
             "ok": True,
-            "result": {"current": "desk", "active": "exact"},
+            "result": {
+                "current": "desk",
+                "active": "other" if disturbance == "window" else "exact",
+            },
         },
     )
     request = {
         "workspace": "desk",
         "window_id": "exact",
-        "deadline": time.monotonic() + 2,
+        "deadline": now + (0.005 if disturbance == "deadline" else 2),
         "keys": "ctrl+v",
+        "input_dir": "/fixture",
+        "text": "fixture",
+        "ref": "e1.1",
     }
-    assert engine._paste_key({**request, "window_id": "other"}) == {"dispatch": "rejected"}
-    assert engine._paste_key({**request, "deadline": 0}) == {"dispatch": "rejected"}
-    assert engine._paste_key(request) == {"dispatch": "confirmed"}
-    assert keys == ["ctrl+v"]
+    ctrl, vee = inputs.chord_keycodes(request["keys"])
+    assert engine._paste_key(request) == {
+        "dispatch": "confirmed" if disturbance == "none" else "rejected"
+    }
+    expected = (
+        [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
+        if disturbance == "none"
+        else [(ctrl, 1), (ctrl, 0)]
+    )
+    assert keys == ([] if disturbance == "window" else expected)
+
+
+@pytest.mark.parametrize("cancellation", ["before_v", "after_v", "after_transfer", "none"])
+def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
+    keys = []
+    ctrl, vee = inputs.chord_keycodes("ctrl+v")
+    events = ["READY", "ARMED", "OWNED"]
+    if cancellation == "before_v":
+        events += ["CANCELLED"]
+    else:
+        events += ["OWNED"]
+        events += ["CANCELLED"] if cancellation == "after_v" else ["TRANSFERRED"]
+    responses = iter(events)
+
+    def next_event(_seconds):
+        event = next(responses)
+        if event == "CANCELLED":
+            assert (vee, 1) in keys if cancellation == "after_v" else (vee, 1) not in keys
+        return event
+
+    helper = SimpleNamespace(
+        send=lambda _cmd, _deadline: True,
+        next_event=next_event,
+        release=lambda **options: options.get("require_owned") and cancellation == "none",
+    )
+    original = inputs._ClipboardHelper
+    helper.owns_selection = lambda deadline: original.owns_selection(helper, deadline)
+    monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _env: helper)
+    inp = object.__new__(inputs.InputBackend)
+    inp._client = SimpleNamespace(
+        _live_device=lambda _role: 1,
+        _emit_key=lambda _device, code, state: keys.append((code, state)),
+        keyboard_key=lambda code, state: keys.append((code, state)),
+    )
+    dispatch = inp.paste_offer(
+        "fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: True, lambda: True
+    )
+    assert dispatch == {"before_v": "rejected", "none": "confirmed"}.get(cancellation, "uncertain")
+    assert keys == (
+        [(ctrl, 1), (ctrl, 0)]
+        if cancellation == "before_v"
+        else [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
+    )

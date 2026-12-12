@@ -9,6 +9,30 @@ MAX_BYTES = 1024 * 1024
 READ_CHARS = 32768
 
 
+def paste_focus(request: dict[str, Any]) -> str | None:
+    """Bind or recheck the focused accessible in the authorized window without reading text."""
+    from kwin_mcp.accessibility import _REFS, _Criteria, _resolve_refs, _walk, _WalkLimits
+
+    window_id = request["window_id"]
+    ref = request.get("ref")
+    if ref is not None:
+        resolved = _resolve_refs([ref], read_text=False)[0]
+        info = resolved.info
+        if (
+            resolved.entry is not None
+            and info
+            and info.window_id == window_id
+            and "focused" in info.states
+        ):
+            return ref
+        return None
+    limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=1)
+    focused = _walk(_Criteria(states=("focused",)), limits)
+    if limits.truncated or len(focused) != 1 or focused[0].info.window_id != window_id:
+        return None
+    return _REFS.mint(focused[0].entry)
+
+
 def edit(request: dict[str, Any]) -> dict[str, Any]:
     from kwin_mcp.accessibility import Atspi, _resolve_refs
 
