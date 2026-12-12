@@ -651,7 +651,7 @@ class _Resolved:
     error: str = ""
 
 
-def _resolve_refs(refs: list[str]) -> list[_Resolved]:
+def _resolve_refs(refs: list[str], *, read_text: bool = True) -> list[_Resolved]:
     """Re-read every ref's element with its live rect and window mapping.
 
     A ref is stale when it is malformed, of another generation, unknown or
@@ -691,7 +691,9 @@ def _resolve_refs(refs: list[str]) -> list[_Resolved]:
             results.append(_Resolved(ref, error=str(exc)))
             continue
         try:
-            info = _extract_info(entry.accessible, entry.depth)
+            info = _extract_info(
+                entry.accessible, entry.depth, _MAX_TEXT_CHARS if read_text else None
+            )
             _to_logical(info, entry.scale)
         except Exception:
             info = None
@@ -1734,7 +1736,7 @@ def _to_logical(info: ElementInfo, scale: float) -> None:
 
 
 def _extract_info(
-    element: Atspi.Accessible, depth: int, text_max_chars: int = _MAX_TEXT_CHARS
+    element: Atspi.Accessible, depth: int, text_max_chars: int | None = _MAX_TEXT_CHARS
 ) -> ElementInfo:
     """Extract information from an AT-SPI accessible element.
 
@@ -1779,8 +1781,8 @@ def _extract_info(
     # cap keeps a whole document out of a tree dump that walks every element.
     text = ""
     try:
-        text_iface = element.get_text_iface()
-        if text_iface is not None:
+        text_iface = element.get_text_iface() if text_max_chars is not None else None
+        if text_iface is not None and text_max_chars is not None:
             # Call through the interface class: the bound method on the
             # accessible returns an empty string on this PyGObject version.
             count = Atspi.Text.get_character_count(text_iface)
@@ -1879,6 +1881,15 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     if op == "resolve":
         return {"ok": True, "result": resolve_refs([str(ref) for ref in request.get("refs", [])])}
 
+    if op == "edit_text":
+        from kwin_mcp.editable_text import edit
+
+        try:
+            result = edit(request)
+        except Exception:
+            result = {"dispatch": "unknown"}
+        return {"ok": True, "result": result}
+
     if op == "action":
         try:
             result = invoke_action(
@@ -1956,7 +1967,7 @@ def _serve(generation: int) -> None:
 # The worker's event listener; kept referenced so it stays registered.
 _LISTENERS: list[Any] = []
 # Requests that read the AT-SPI tree; the first one subscribes to popup events.
-_ATSPI_OPS = frozenset({"query", "wait", "resolve", "action"})
+_ATSPI_OPS = frozenset({"query", "wait", "resolve", "action", "edit_text"})
 _SUBSCRIBE_TRIED: list[bool] = []
 
 

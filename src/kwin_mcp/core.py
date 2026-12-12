@@ -1506,6 +1506,23 @@ class AutomationEngine:
             }
         )
 
+    def _element_text(self, fields: dict[str, Any]) -> dict[str, Any]:
+        try:
+            self._require_control()
+        except RuntimeError:
+            return {"dispatch": "rejected"}
+        seconds = min(15, fields["deadline"] - time.monotonic())
+        if seconds <= 0:
+            return {"dispatch": "rejected"}
+        try:
+            return self._atspi_result(
+                self._run_atspi("edit_text", retry=False, timeout_s=seconds, **fields)
+            )
+        except _AtspiRequestNotSentError:
+            return {"dispatch": "rejected"}
+        except Exception:
+            return {"dispatch": "unknown"}
+
     def element_act(
         self, element: ElementAddress, action: str | Sequence[str], capture: Capture | None = None
     ) -> ElementActResult:
@@ -2169,6 +2186,28 @@ class AutomationEngine:
         )
 
     # ── Keyboard ──────────────────────────────────────────────────────────
+
+    def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
+        chord = fields["keys"]
+        try:
+            inp, _warnings = self._input_prologue()
+            inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
+            reply = self._run_kwin_query({"op": "window_snapshot"})
+            view = reply["result"] if reply["ok"] else {}
+            if (view.get("current"), view.get("active")) != (
+                fields["workspace"],
+                fields["window_id"],
+            ):
+                return {"dispatch": "rejected"}
+            if time.monotonic() >= fields["deadline"]:
+                return {"dispatch": "rejected"}
+        except Exception:
+            return {"dispatch": "rejected"}
+        try:
+            inp.keyboard_key(chord)
+            return {"dispatch": "confirmed"}
+        except Exception:
+            return {"dispatch": "unknown"}
 
     def keyboard_press(self, keys: KeyChord, capture: Capture | None = None) -> KeyboardPressResult:
         """Press and release one key or chord, e.g. "Return" or "ctrl+shift+t"."""

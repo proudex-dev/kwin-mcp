@@ -83,6 +83,7 @@ from kwin_mcp.core import (
     AutomationEngine,
     CloseTarget,
 )
+from kwin_mcp.editable_text import MAX_BYTES as EDIT_TEXT_MAX_BYTES
 from kwin_mcp.input import abort_waits
 from kwin_mcp.models import (
     ANY_ELEMENT,
@@ -1870,6 +1871,10 @@ class KwinServer(MCPServer[dict[str, Any]]):
         arguments: dict[str, Any],
         context: Context[dict[str, Any], Any] | None,
     ) -> CallToolResult | InputRequiredResult:
+        if name == "element_text":
+            return await self._element_text(arguments)
+        if name == "paste_key":
+            return await self._paste_key(arguments)
         removed = removed_tool_text(name)
         if removed is not None:
             raise ToolError(removed)
@@ -1890,6 +1895,49 @@ class KwinServer(MCPServer[dict[str, Any]]):
             if hint is None:
                 raise
             raise ToolError(f"{exc}\n{hint}") from exc
+
+    async def _element_text(self, arguments: dict[str, Any]) -> CallToolResult:
+        result: dict[str, Any] = {"dispatch": "rejected"}
+        try:
+            text = arguments.get("text", "")
+            allowed = {"ref", "window_id", "mode", "text", "focused", "deadline"}
+            if (
+                set(arguments) <= allowed
+                and isinstance(arguments.get("ref"), str)
+                and isinstance(arguments.get("window_id"), str)
+                and arguments.get("mode") in ("inspect", "replace", "insert")
+                and isinstance(arguments.get("focused", False), bool)
+                and type(arguments.get("deadline")) in (int, float)
+                and 0 < arguments["deadline"] - time.monotonic() <= 30
+                and isinstance(text, str)
+                and len(text.encode()) <= EDIT_TEXT_MAX_BYTES
+            ):
+                result = await _on_tool_thread(lambda: self.engine._element_text(arguments))
+        except UnicodeError:
+            pass
+        except _ToolThreadError:
+            result = {"dispatch": "unknown"}
+        return CallToolResult(
+            content=[TextContent(text=result["dispatch"])], structured_content=result
+        )
+
+    async def _paste_key(self, arguments: dict[str, Any]) -> CallToolResult:
+        result = {"dispatch": "rejected"}
+        if (
+            set(arguments) == {"keys", "workspace", "window_id", "deadline"}
+            and arguments["keys"] in ("ctrl+v", "ctrl+shift+v")
+            and isinstance(arguments["workspace"], str)
+            and isinstance(arguments["window_id"], str)
+            and type(arguments["deadline"]) in (int, float)
+            and 0 < arguments["deadline"] - time.monotonic() <= 30
+        ):
+            try:
+                result = await _on_tool_thread(lambda: self.engine._paste_key(arguments))
+            except _ToolThreadError:
+                result = {"dispatch": "unknown"}
+        return CallToolResult(
+            content=[TextContent(text=result["dispatch"])], structured_content=result
+        )
 
     # Resources and completion
 
