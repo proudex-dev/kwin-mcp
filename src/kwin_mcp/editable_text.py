@@ -53,11 +53,13 @@ def edit(request: dict[str, Any]) -> dict[str, Any]:
         return {"dispatch": "rejected"}
     accessible = resolved.entry.accessible
     info = resolved.info
+    states = set(info.states)
     field = info.role.casefold() in {"text", "entry", "password text", "edit bar", "paragraph"}
     if (
         not field
-        or "editable" not in info.states
-        or not {"enabled", "sensitive"} <= set(info.states)
+        or "editable" not in states
+        or "read-only" in states
+        or not states.intersection({"enabled", "sensitive"})
     ):
         return {"dispatch": "rejected"}
     if request.get("focused") and "focused" not in info.states:
