@@ -1,6 +1,6 @@
 """AT-SPI2 accessibility worker.
 
-Runs as ``python -m kwin_mcp.accessibility --serve --generation <N>`` on the
+Runs via ``python -m kwin_mcp.accessibility_worker --serve --generation <N>`` on the
 session's D-Bus: it answers newline-delimited JSON requests on stdin until
 stdin closes, one response line per request. The automation engine keeps one
 worker per session bus and bumps ``N`` on every (re)spawn.
@@ -21,7 +21,6 @@ names its ``Atspi.Accessible`` in this worker's LRU ref table.
 
 from __future__ import annotations
 
-import argparse
 import difflib
 import json
 import os
@@ -2011,15 +2010,3 @@ def _unix_fd_add(
         GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, fd, condition, callback)
         return
     GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, fd, condition, callback)
-
-
-def _main(argv: list[str]) -> None:
-    parser = argparse.ArgumentParser(prog="python -m kwin_mcp.accessibility")
-    parser.add_argument("--serve", action="store_true", required=True)
-    parser.add_argument("--generation", type=int, default=1)
-    args = parser.parse_args(argv)
-    _serve(args.generation)
-
-
-if __name__ == "__main__":
-    _main(sys.argv[1:])

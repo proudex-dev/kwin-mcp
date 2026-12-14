@@ -211,13 +211,16 @@ def _group_pids(pgid: int) -> set[int]:
 
 
 def _atspi_workers() -> set[int]:
-    """Live AT-SPI worker pids (``python -m kwin_mcp.accessibility --serve``), any owner."""
+    """Live AT-SPI worker pids (including workers from older installs), any owner."""
     result = set()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or not _is_live(entry.name):
             continue
         argv = _cmdline(entry.name)
-        if "kwin_mcp.accessibility" in argv and "--serve" in argv:
+        if "--serve" in argv and {
+            "kwin_mcp.accessibility_worker",
+            "kwin_mcp.accessibility",
+        }.intersection(argv):
             result.add(int(entry.name))
     return result
 

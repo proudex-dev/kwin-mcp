@@ -641,7 +641,7 @@ class AutomationEngine:
                 [
                     sys.executable,
                     "-m",
-                    "kwin_mcp.accessibility",
+                    "kwin_mcp.accessibility_worker",
                     "--serve",
                     "--generation",
                     str(generation),
@@ -711,7 +711,7 @@ class AutomationEngine:
     ) -> dict[str, Any]:
         """Run an AT-SPI2 request in the long-lived worker bound to the session bus.
 
-        The worker (``python -m kwin_mcp.accessibility --serve``) is started once
+        The worker (``python -m kwin_mcp.accessibility_worker --serve``) is started once
         per session bus and reused, so each call skips interpreter startup and the
         PyGObject/Atspi import. A timeout, worker exit or worker-side exception
         discards the worker and retries once on a fresh one. ``heartbeat`` is
