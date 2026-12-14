@@ -13,7 +13,13 @@ coordination. An uncertain mutation must not be retried automatically.
 The private `paste_key` companion owns the temporary clipboard offer. After
 confirming ownership, it re-verifies the exact window and bound accessible
 field before pressing Ctrl and again immediately before V. Lost ownership
-or a changed target after V makes the outcome uncertain. The gateway obtains
+or a changed target after V makes the outcome uncertain. A transfer counts
+only if the helper fully writes the text to a Wayland request observed after
+the final key dispatch boundary. An earlier selection read cannot satisfy
+the wait or consume the notification for a later read. If there is no
+qualifying transfer, the result is uncertain. Wayland does not identify the
+requester or confirm that a field changed: the gateway reports a confirmed
+transfer as `dispatched_unverified`, not `verified`. The gateway obtains
 visible input consent. A compositor focus change can still race EIS delivery.
 Older gateways may include `input_dir`; the backend ignores it for wire
 compatibility and does not use physical devices.

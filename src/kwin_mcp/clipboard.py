@@ -22,9 +22,13 @@ stdin command protocol (binary-safe framing):
     ARM\\n
         Reply ARMED and count the first fully written text send as
         TRANSFERRED. Hint sends and failed sends never count.
+    WATCH <monotonic_ns>\\n
+        Use the dispatch clock to count only fully written text sends whose
+        requests were observed at or after dispatch, including sends already
+        completed before WATCH arrived. Mutually exclusive with ARM.
     CHECK\\n
-        Roundtrip with the compositor and reply OWNED only if the armed
-        source is still current. CANCELLED takes precedence over OWNED.
+        Roundtrip with the compositor and reply OWNED only if our source is
+        still current. CANCELLED takes precedence over OWNED.
     RELEASE\\n
         Destroy our temporary source, confirm with a roundtrip, reply
         RELEASED and exit. An already observed replacement emits CANCELLED
@@ -40,8 +44,8 @@ stdin command protocol (binary-safe framing):
 Wayland data-control has no atomic compare-and-swap for restoring a selection.
 Cleanup only destroys our own source. A previous selection may be lost.
 A newer selection stays with its owner even if CANCELLED is still queued.
-TRANSFERRED means a client finished reading the text while armed. Wayland
-does not identify the reader, and a client may keep the bytes it already read.
+TRANSFERRED means the helper wrote all the text to a requester's fd. Wayland
+does not identify the reader or confirm that a field accepted the text.
 The KDE hint keeps the temporary content out of cooperating managers' history.
 Payloads stay in pipes and memory. The helper wipes its canonical buffers.
 Framing errors emit one ERR line and close stdin. Exit codes are 0 for clean
@@ -329,13 +333,14 @@ def _sig_args(sig: bytes) -> list[int]:
 class _SendCtx:
     """One in-flight non-blocking write to a requester's fd."""
 
-    __slots__ = ("data", "deadline", "fd", "mime", "offset")
+    __slots__ = ("data", "deadline", "fd", "mime", "offset", "requested_ns")
 
     def __init__(self, fd: int, mime: str, data: bytes | bytearray) -> None:
         self.fd = fd
         self.mime = mime
         self.data = data
         self.offset = 0
+        self.requested_ns = time.monotonic_ns()
         self.deadline = time.monotonic() + SEND_DEADLINE_S
 
 
@@ -390,6 +395,8 @@ class _ClipboardHelper:
         self._sends: list[_SendCtx] = []
         self._writable: set[int] = set()
         self._transferred = False
+        self._last_text_request_ns = -1
+        self._watch_from_ns: int | None = None
         self._exit_code = 0
         self._done = False
 
@@ -546,7 +553,15 @@ class _ClipboardHelper:
                 elif n > MAX_COPY_BYTES:
                     self._protocol_error("copy length out of bounds")
                 return  # a valid COPY header is followed by payload, not lines
-            if cmd not in (b"ARM", b"CHECK", b"RELEASE", b"RELEASE_CHECKED", b"RESTORE", b"QUIT"):
+            if cmd not in (
+                b"ARM",
+                b"WATCH",
+                b"CHECK",
+                b"RELEASE",
+                b"RELEASE_CHECKED",
+                b"RESTORE",
+                b"QUIT",
+            ):
                 self._protocol_error("unknown command")
                 return
 
@@ -861,10 +876,22 @@ class _ClipboardHelper:
             self.phase = "own-armed"
             self.phase_deadline = time.monotonic() + ARMED_DEADLINE_S
             self._say("ARMED")
-        elif self.phase == "own-armed":
+        elif self.phase == "own-armed" and self._watch_from_ns is None:
             self._say("ARMED")
         else:
             self._fail("cannot arm now")
+
+    def _cmd_watch(self, parts: list[bytes]) -> None:
+        timestamp = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else -1
+        if not 0 <= timestamp <= time.monotonic_ns():
+            self._protocol_error("bad watch timestamp")
+        elif self.phase != "own-unarmed" or self._secret_src is None:
+            self._fail("cannot watch now")
+        else:
+            self._watch_from_ns = timestamp
+            self.phase = "own-armed"
+            self.phase_deadline = time.monotonic() + ARMED_DEADLINE_S
+            self._report_transfer()
 
     def _cmd_release(self, event: str, *, check: bool = False) -> None:
         if self._secret_src is None:
@@ -892,8 +919,8 @@ class _ClipboardHelper:
             self._exit_code = 2
 
     def _cmd_check(self) -> None:
-        if self.phase != "own-armed" or self._secret_src is None:
-            self._fail("no armed source")
+        if self.phase not in ("own-unarmed", "own-armed") or self._secret_src is None:
+            self._fail("no current source")
         elif not self._roundtrip(ROUNDTRIP_DEADLINE_S):
             self._fail("ownership roundtrip timed out")
         elif self._secret_src is not None:
@@ -937,6 +964,8 @@ class _ClipboardHelper:
                 self._pending_copy_len = n
             elif cmd == b"ARM":
                 self._cmd_arm()
+            elif cmd == b"WATCH":
+                self._cmd_watch(parts)
             elif cmd == b"CHECK":
                 self._cmd_check()
             elif cmd in (b"RELEASE", b"RELEASE_CHECKED", b"RESTORE"):
@@ -977,11 +1006,15 @@ class _ClipboardHelper:
             os.close(c.fd)
         if c in self._sends:
             self._sends.remove(c)
+        if completed and c.mime in (MIME_TEXT_UTF8, MIME_TEXT):
+            self._last_text_request_ns = max(self._last_text_request_ns, c.requested_ns)
+            self._report_transfer()
+
+    def _report_transfer(self) -> None:
         if (
-            completed
-            and self.phase == "own-armed"
-            and c.mime in (MIME_TEXT_UTF8, MIME_TEXT)
+            self.phase == "own-armed"
             and not self._transferred
+            and (self._watch_from_ns is None or self._last_text_request_ns >= self._watch_from_ns)
         ):
             self._transferred = True
             self._say("TRANSFERRED")
