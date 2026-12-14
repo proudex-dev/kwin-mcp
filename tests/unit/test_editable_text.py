@@ -207,17 +207,31 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
 
 @pytest.mark.parametrize(
     "cancellation",
-    ["before_v", "after_v", "after_transfer", "focus_during_ownership", "focus_after_v", "none"],
+    [
+        "before_v",
+        "after_v",
+        "after_transfer",
+        "focus_during_ownership",
+        "focus_after_v",
+        "unobserved",
+        "none",
+    ],
 )
 def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
     keys = []
     ctrl, vee = inputs.chord_keycodes("ctrl+v")
-    events = ["READY", "ARMED", "OWNED"]
+    events = ["READY", "OWNED"]
     if cancellation == "before_v":
         events += ["CANCELLED"]
     else:
         events += ["OWNED"]
-        events += ["CANCELLED"] if cancellation == "after_v" else ["TRANSFERRED"]
+        events += [
+            "CANCELLED"
+            if cancellation == "after_v"
+            else None
+            if cancellation == "unobserved"
+            else "TRANSFERRED"
+        ]
     responses = iter(events)
     focused = True
 
@@ -234,14 +248,21 @@ def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
             assert (vee, 1) in keys if cancellation == "after_v" else (vee, 1) not in keys
         return event
 
+    def send(command, _deadline):
+        if command.startswith(b"WATCH "):
+            assert keys == [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
+            assert command == b"WATCH 101\n"
+        return True
+
     helper = SimpleNamespace(
-        send=lambda _cmd, _deadline: True,
+        send=send,
         next_event=next_event,
         release=lambda **options: options.get("require_owned") and cancellation != "after_transfer",
     )
     original = inputs._ClipboardHelper
     helper.owns_selection = lambda deadline: original.owns_selection(helper, deadline)
     monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _env: helper)
+    monkeypatch.setattr(inputs.time, "monotonic_ns", lambda: 100 + len(keys))
     inp = object.__new__(inputs.InputBackend)
     inp._client = SimpleNamespace(
         _live_device=lambda _role: 1,

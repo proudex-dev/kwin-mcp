@@ -1293,11 +1293,7 @@ class _ClipboardHelper:
         deadline = min(deadline, time.monotonic() + _CLIPBOARD_ARM_TIMEOUT)
         if not self.send(b"CHECK\n", deadline):
             return False
-        while time.monotonic() < deadline:
-            event = self.next_event(deadline - time.monotonic())
-            if event != "TRANSFERRED":
-                return event == "OWNED"
-        return False
+        return self.next_event(deadline - time.monotonic()) == "OWNED"
 
 
 def _is_are(count: int) -> str:
@@ -1852,6 +1848,7 @@ class InputBackend:
         deadline: float,
         target_unchanged: Callable[[], bool],
         owns_selection: Callable[[], bool] | None = None,
+        before_paste: Callable[[], None] | None = None,
     ) -> str:
         """Reject before the paste key if its guards or budget no longer hold."""
         *modifiers, keycode = chord_keycodes(key)
@@ -1871,6 +1868,8 @@ class InputBackend:
                 with key_fence():
                     if time.monotonic() >= deadline:
                         return "rejected"
+                    if code == keycode and before_paste is not None:
+                        before_paste()
                     pressed.append(code)
                     dispatched = code == keycode
                     self._client._emit_key(device, code, _PRESSED)
@@ -1918,22 +1917,29 @@ class InputBackend:
                 return "rejected"
             if helper.next_event(ready - time.monotonic()) != "READY":
                 return "rejected"
-            armed = min(deadline, time.monotonic() + _CLIPBOARD_ARM_TIMEOUT)
-            if not helper.send(b"ARM\n", armed):
-                return "rejected"
-            if helper.next_event(armed - time.monotonic()) != "ARMED":
-                return "rejected"
             if not helper.owns_selection(deadline):
                 return "rejected"
 
+            dispatched_ns = 0
+
+            def mark_dispatch() -> None:
+                nonlocal dispatched_ns
+                dispatched_ns = time.monotonic_ns()
+
             dispatch = self.guarded_paste_key(
-                chord, deadline, target_unchanged, lambda: helper.owns_selection(deadline)
+                chord,
+                deadline,
+                target_unchanged,
+                lambda: helper.owns_selection(deadline),
+                before_paste=mark_dispatch,
             )
             if dispatch != "confirmed":
                 return dispatch
             try:
-                transfer_s = min(_CLIPBOARD_TRANSFER_TIMEOUT, deadline - time.monotonic())
-                if helper.next_event(transfer_s) != "TRANSFERRED":
+                transfer_deadline = min(deadline, time.monotonic() + _CLIPBOARD_TRANSFER_TIMEOUT)
+                if not helper.send(b"WATCH %d\n" % dispatched_ns, transfer_deadline):
+                    return "uncertain"
+                if helper.next_event(transfer_deadline - time.monotonic()) != "TRANSFERRED":
                     return "uncertain"
                 if not target_unchanged() or not helper.release(require_owned=True, reap=True):
                     return "uncertain"
