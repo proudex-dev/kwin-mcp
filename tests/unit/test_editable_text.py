@@ -1,7 +1,6 @@
 import asyncio
 import threading
 import time
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -152,14 +151,11 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     monkeypatch.setattr(
         inp,
         "paste_offer",
-        lambda _text, _env, key, deadline, guard, _input: inp.guarded_paste_key(
-            key, deadline, guard
-        ),
+        lambda _text, _env, key, deadline, guard: inp.guarded_paste_key(key, deadline, guard),
     )
     monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
     monkeypatch.setattr(engine, "_session_env", dict)
     monkeypatch.setattr(engine, "_run_atspi", focus)
-    monkeypatch.setattr("kwin_mcp.core.watch_paste_input", lambda _root: nullcontext(lambda: True))
     monkeypatch.setattr(
         engine,
         "_run_kwin_query",
@@ -176,7 +172,6 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
         "window_id": "exact",
         "deadline": now + (0.005 if disturbance == "deadline" else 2),
         "keys": "ctrl+v",
-        "input_dir": "/fixture",
         "text": "fixture",
         "ref": "e1.1",
     }
@@ -235,9 +230,7 @@ def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
         _emit_key=lambda _device, code, state: keys.append((code, state)),
         keyboard_key=lambda code, state: keys.append((code, state)),
     )
-    dispatch = inp.paste_offer(
-        "fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: focused, lambda: True
-    )
+    dispatch = inp.paste_offer("fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: focused)
     rejected = cancellation in {"before_v", "focus_during_ownership"}
     assert dispatch == (
         "rejected" if rejected else "confirmed" if cancellation == "none" else "uncertain"
@@ -283,7 +276,6 @@ def test_fence_advance_supersedes_an_in_flight_paste_and_restart_rejects_it(monk
             "window_id": "exact",
             "text": "fixture",
             "deadline": time.monotonic() + 5,
-            "input_dir": "/fixture",
             "input_fence": binding,
         }
         original = asyncio.create_task(server.call_tool("paste_key", fields))

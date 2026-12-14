@@ -38,7 +38,6 @@ from kwin_mcp.input import (
     finger_offsets,
     modifier_keycodes,
     text_keycodes,
-    watch_paste_input,
 )
 from kwin_mcp.models import (
     ANY_ELEMENT,
@@ -2215,28 +2214,25 @@ class AutomationEngine:
             )
 
         try:
-            with watch_paste_input(Path(fields["input_dir"])) as unchanged:
-                inp, _warnings = self._input_prologue()
-                inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
-                if time.monotonic() >= deadline or not window_is_focused():
-                    return {"dispatch": "rejected"}
-                ref = focus_ref(fields.get("ref"))
-                if not ref or not unchanged():
-                    return {"dispatch": "rejected"}
-                env = self._session_env()
+            inp, _warnings = self._input_prologue()
+            inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
+            if time.monotonic() >= deadline or not window_is_focused():
+                return {"dispatch": "rejected"}
+            ref = focus_ref(fields.get("ref"))
+            if not ref:
+                return {"dispatch": "rejected"}
+            env = self._session_env()
 
-                def target_unchanged() -> bool:
-                    return window_is_focused() and focus_ref(ref) == ref
+            def target_unchanged() -> bool:
+                return window_is_focused() and focus_ref(ref) == ref
 
-                try:
-                    dispatch = inp.paste_offer(
-                        fields["text"], env, chord, deadline, target_unchanged, unchanged
-                    )
-                except Exception:
-                    dispatch = "unknown"
-                return {"dispatch": dispatch}
         except Exception:
             return {"dispatch": "rejected"}
+        try:
+            dispatch = inp.paste_offer(fields["text"], env, chord, deadline, target_unchanged)
+        except Exception:
+            dispatch = "unknown"
+        return {"dispatch": dispatch}
 
     def keyboard_press(self, keys: KeyChord, capture: Capture | None = None) -> KeyboardPressResult:
         """Press and release one key or chord, e.g. "Return" or "ctrl+shift+t"."""

@@ -1994,17 +1994,15 @@ class KwinServer(MCPServer[dict[str, Any]]):
 
     async def _paste_key(self, arguments: dict[str, Any]) -> CallToolResult:
         result = {"dispatch": "rejected"}
-        required = {"keys", "workspace", "window_id", "deadline", "text", "input_dir"}
+        required = {"keys", "workspace", "window_id", "deadline", "text"}
         if (
-            required <= set(arguments) <= required | {"ref"}
+            required <= set(arguments) <= required | {"ref", "input_dir"}
             and arguments["keys"] in ("ctrl+v", "ctrl+shift+v")
             and isinstance(arguments["workspace"], str)
             and isinstance(arguments["window_id"], str)
             and isinstance(arguments["text"], str)
             and 0 < len(arguments["text"]) <= EDIT_TEXT_MAX_BYTES
             and all(ord(char) >= 32 and not 127 <= ord(char) < 160 for char in arguments["text"])
-            and isinstance(arguments["input_dir"], str)
-            and os.path.isabs(arguments["input_dir"])
             and isinstance(arguments.get("ref", ""), str)
             and type(arguments["deadline"]) in (int, float)
             and 0 < arguments["deadline"] - time.monotonic() <= 30

@@ -17,8 +17,6 @@ import difflib
 import os
 import select
 import shutil
-import stat
-import struct
 import subprocess
 import sys
 import threading
@@ -39,7 +37,6 @@ from kwin_mcp.models import HeldInput, TypeRoute, count
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-    from pathlib import Path
 
 # Longest uninterrupted sleep while holding a button or touch point, so a
 # long-press can report progress; the total hold duration is unchanged.
@@ -1118,7 +1115,6 @@ _CLIPBOARD_RELEASE_TIMEOUT = RELEASE_ROUNDTRIP_S + _CLIPBOARD_MARGIN
 _CLIPBOARD_EVENTS = frozenset(
     {"READY", "ARMED", "OWNED", "TRANSFERRED", "CANCELLED", "RELEASED", "ERR"}
 )
-_INPUT_EVENT = struct.Struct("@llHHi")
 
 # Paste chord selection. GUI toolkits paste on Ctrl+V and ignore it otherwise,
 # but a terminal that does not bind the sent chord forwards it to the pty as ^V
@@ -1302,43 +1298,6 @@ class _ClipboardHelper:
             if event != "TRANSFERRED":
                 return event == "OWNED"
         return False
-
-
-@contextlib.contextmanager
-def watch_paste_input(root: Path):
-    """Watch physical input during the offer; injected EIS events do not use evdev."""
-    with contextlib.ExitStack() as stack:
-        devices = []
-        paths = set(root.glob("event*"))
-        for path in paths:
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-            except OSError:
-                continue
-            stack.callback(os.close, fd)
-            if stat.S_ISCHR(os.fstat(fd).st_mode):
-                devices.append(fd)
-
-        def unchanged() -> bool:
-            if not devices or set(root.glob("event*")) != paths:
-                return False
-            for fd in devices:
-                try:
-                    data = os.read(fd, _INPUT_EVENT.size * 64)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    return False
-                if not data or len(data) == _INPUT_EVENT.size * 64:
-                    return False
-                if any(
-                    kind == 1 or (kind == 2 and code in {6, 8, 11, 12}) or (kind, code) == (0, 3)
-                    for _, _, kind, code, _ in _INPUT_EVENT.iter_unpack(data)
-                ):
-                    return False
-            return True
-
-        yield unchanged
 
 
 def _is_are(count: int) -> str:
@@ -1941,7 +1900,6 @@ class InputBackend:
         chord: str,
         deadline: float,
         target_unchanged: Callable[[], bool],
-        input_unchanged: Callable[[], bool],
     ) -> str:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
         try:
@@ -1968,11 +1926,8 @@ class InputBackend:
             if not helper.owns_selection(deadline):
                 return "rejected"
 
-            def target_is_current() -> bool:
-                return input_unchanged() and target_unchanged()
-
             dispatch = self.guarded_paste_key(
-                chord, deadline, target_is_current, lambda: helper.owns_selection(deadline)
+                chord, deadline, target_unchanged, lambda: helper.owns_selection(deadline)
             )
             if dispatch != "confirmed":
                 return dispatch
@@ -1980,9 +1935,9 @@ class InputBackend:
                 transfer_s = min(_CLIPBOARD_TRANSFER_TIMEOUT, deadline - time.monotonic())
                 if helper.next_event(transfer_s) != "TRANSFERRED":
                     return "uncertain"
-                if not target_is_current() or not helper.release(require_owned=True, reap=True):
+                if not target_unchanged() or not helper.release(require_owned=True, reap=True):
                     return "uncertain"
-                if not target_is_current():
+                if not target_unchanged():
                     return "uncertain"
                 with key_fence():
                     if time.monotonic() >= deadline:
