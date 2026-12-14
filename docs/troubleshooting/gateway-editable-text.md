@@ -15,6 +15,8 @@ confirming ownership, it re-verifies the exact window and bound accessible
 field before pressing Ctrl and again immediately before V. Lost ownership
 or a changed target after V makes the outcome uncertain. The gateway obtains
 visible input consent. A compositor focus change can still race EIS delivery.
+Older gateways may include `input_dir`; the backend ignores it for wire
+compatibility and does not use physical devices.
 
 Coordinated calls carry the backend generation and a monotonic transaction
 token. The private `input_fence` no-op records a higher token even when the

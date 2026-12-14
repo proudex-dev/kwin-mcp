@@ -15,8 +15,13 @@ from kwin_mcp.models import KeyboardPressResult
 from kwin_mcp.server import build_server
 
 
-@pytest.mark.parametrize("tool", ["keyboard_press", "paste_key"])
-def test_superseded_input_receives_mcp_result_and_releases_modifiers(monkeypatch, tool):
+@pytest.mark.parametrize(
+    ("tool", "legacy_input_dir"),
+    [("keyboard_press", False), ("paste_key", False), ("paste_key", True)],
+)
+def test_superseded_input_receives_mcp_result_and_releases_modifiers(
+    monkeypatch, tool, legacy_input_dir
+):
     entered = threading.Event()
     resume = threading.Event()
     keys = []
@@ -67,8 +72,9 @@ def test_superseded_input_receives_mcp_result_and_releases_modifiers(monkeypatch
                         window_id="exact",
                         text="fixture",
                         deadline=time.monotonic() + 10,
-                        input_dir="/fixture",
                     )
+                    if legacy_input_dir:
+                        fields["input_dir"] = "/dev/input"
                 call = asyncio.create_task(session.call_tool(tool, fields))
                 try:
                     assert await asyncio.to_thread(entered.wait, 5)
