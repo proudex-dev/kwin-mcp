@@ -78,6 +78,24 @@ def test_unicode_multiline_native_insert_and_empty_replace(field):
     assert entry.writes == [text, ""]
 
 
+@pytest.mark.parametrize(
+    ("states", "allowed"),
+    [
+        (["editable", "sensitive"], True),
+        (["editable", "enabled"], True),
+        (["editable"], False),
+        (["editable", "sensitive", "read-only"], False),
+        (["enabled", "sensitive"], False),
+    ],
+)
+def test_native_text_availability(field, states, allowed):
+    entry, info = field
+    info.states = states
+    assert edit(fields("inspect"))["dispatch"] == ("inspected" if allowed else "rejected")
+    assert edit(fields("replace", "fixture"))["dispatch"] == ("verified" if allowed else "rejected")
+    assert entry.writes == (["fixture"] if allowed else [])
+
+
 def test_window_focus_and_deadline_refuse_before_editing(field):
     entry, _ = field
     assert edit(fields("replace", "fixture", window_id="other"))["dispatch"] == "rejected"
