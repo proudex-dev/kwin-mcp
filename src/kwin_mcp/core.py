@@ -28,6 +28,7 @@ from typing import Any, Literal
 from xml.etree import ElementTree
 
 from kwin_mcp import progress
+from kwin_mcp.editable_text import PASTE_WALK_S
 from kwin_mcp.geometry import select_one, select_windows, window_from_kwin
 from kwin_mcp.input import (
     EIS_DISCONNECTED_WARNING,
@@ -2207,7 +2208,8 @@ class AutomationEngine:
                 self._run_atspi(
                     "paste_focus",
                     retry=False,
-                    timeout_s=min(2, seconds),
+                    timeout_s=min(PASTE_WALK_S + 1 if ref is None else 2, seconds),
+                    deadline=deadline,
                     window_id=fields["window_id"],
                     ref=ref,
                 )

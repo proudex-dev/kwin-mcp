@@ -130,3 +130,20 @@ def test_failed_second_frame_read_preserves_refs(browser, monkeypatch):
         patch.setattr(accessibility, "_kwin_windows", iter(snapshots()).__next__)
         assert paste_focus({**TARGET, "ref": ref}) is None
     assert paste_focus({**TARGET, "ref": ref}) == ref
+
+
+@pytest.mark.parametrize("seconds_per_node, expected", [(0.00035, True), (0.0006, False)])
+def test_large_tree_keeps_a_finite_full_walk(browser, monkeypatch, seconds_per_node, expected):
+    _, frame, _, field = browser
+    frame.children = [Node("") for _ in range(18000)] + [field]
+    now = 0.0
+    original = Node.get_state_set
+
+    def delayed(node):
+        nonlocal now
+        now += seconds_per_node
+        return original(node)
+
+    monkeypatch.setattr(Node, "get_state_set", delayed)
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: now)
+    assert bool(paste_focus(TARGET)) is expected

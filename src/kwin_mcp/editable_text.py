@@ -7,6 +7,7 @@ from typing import Any
 
 MAX_BYTES = 1024 * 1024
 READ_CHARS = 32768
+PASTE_WALK_S = 8.0
 
 
 def paste_focus(request: dict[str, Any]) -> str | None:
@@ -26,7 +27,12 @@ def paste_focus(request: dict[str, Any]) -> str | None:
         ):
             return ref
         return None
-    limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=1)
+    # Scan the whole frame to detect a second focused node. Leave IPC headroom
+    # for the stability snapshot and returning a refusal before the caller times out.
+    budget = PASTE_WALK_S
+    if "deadline" in request:
+        budget = min(budget, max(0.0, request["deadline"] - time.monotonic() - 1))
+    limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=budget)
     focused = _walk(_Criteria(states=("focused",)), limits, paste_window=window_id)
     if limits.truncated or len(focused) != 1 or focused[0].info.window_id != window_id:
         return None
