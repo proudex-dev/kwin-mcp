@@ -49,9 +49,7 @@ def test_superseded_input_receives_mcp_result_and_releases_modifiers(
     monkeypatch.setattr(
         engine,
         "_paste_key",
-        lambda fields: {
-            "dispatch": inp.guarded_paste_key(fields["keys"], fields["deadline"], lambda: True)
-        },
+        lambda fields: inp.guarded_paste_key(fields["keys"], fields["deadline"], lambda: True),
     )
     server = build_server(engine=engine)._lowlevel_server
 
@@ -84,7 +82,10 @@ def test_superseded_input_receives_mcp_result_and_releases_modifiers(
                     resume.set()
                     result = await asyncio.wait_for(call, 5)
                 assert not result.is_error
-                assert result.structured_content == {"dispatch": "superseded"}
+                expected = {"dispatch": "superseded"}
+                if tool == "paste_key":
+                    expected["reason"] = "input_superseded"
+                assert result.structured_content == expected
                 assert result.content[0].text == "superseded"
                 assert keys == [(ctrl, 1), (ctrl, 0)]
                 if tool == "keyboard_press":

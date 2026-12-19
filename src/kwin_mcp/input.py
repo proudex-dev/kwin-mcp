@@ -1849,25 +1849,25 @@ class InputBackend:
         target_unchanged: Callable[[], bool],
         owns_selection: Callable[[], bool] | None = None,
         before_paste: Callable[[], None] | None = None,
-    ) -> str:
+    ) -> dict[str, str]:
         """Reject before the paste key if its guards or budget no longer hold."""
         *modifiers, keycode = chord_keycodes(key)
         pressed: list[int] = []
         dispatched = False
-        result = "confirmed"
+        result = {"dispatch": "confirmed"}
         try:
             for code in (*modifiers, keycode):
                 device = self._client._live_device("keyboard")
                 if code == keycode and owns_selection is not None and not owns_selection():
-                    return "rejected"
+                    return {"dispatch": "rejected", "reason": "selection_not_owned"}
                 with key_fence():
                     if time.monotonic() >= deadline:
-                        return "rejected"
+                        return {"dispatch": "rejected", "reason": "deadline_expired"}
                 if not target_unchanged():
-                    return "rejected"
+                    return {"dispatch": "rejected", "reason": "target_changed"}
                 with key_fence():
                     if time.monotonic() >= deadline:
-                        return "rejected"
+                        return {"dispatch": "rejected", "reason": "deadline_expired"}
                     if code == keycode and before_paste is not None:
                         before_paste()
                     pressed.append(code)
@@ -1876,9 +1876,13 @@ class InputBackend:
                 if not dispatched:
                     time.sleep(0.01)
         except SupersededError:
-            return "superseded"
+            return {"dispatch": "superseded"}
         except Exception:
-            result = "uncertain" if dispatched else "rejected"
+            result = (
+                {"dispatch": "uncertain"}
+                if dispatched
+                else {"dispatch": "rejected", "reason": "key_guard_failed"}
+            )
         finally:
             release_failed = False
             for code in reversed(pressed):
@@ -1889,8 +1893,10 @@ class InputBackend:
             if release_failed:
                 if not dispatched:
                     raise RuntimeError("Paste chord cleanup failed")
-                result = "uncertain"
-        return result if time.monotonic() < deadline or not dispatched else "uncertain"
+                result = {"dispatch": "uncertain"}
+        return (
+            result if time.monotonic() < deadline or not dispatched else {"dispatch": "uncertain"}
+        )
 
     def paste_offer(
         self,
@@ -1899,26 +1905,28 @@ class InputBackend:
         chord: str,
         deadline: float,
         target_unchanged: Callable[[], bool],
-    ) -> str:
+    ) -> dict[str, str]:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
         try:
             payload = text.encode()
         except UnicodeError:
-            return "rejected"
-        if len(payload) > MAX_COPY_BYTES or time.monotonic() >= deadline:
-            return "rejected"
+            return {"dispatch": "rejected", "reason": "invalid_text"}
+        if time.monotonic() >= deadline:
+            return {"dispatch": "rejected", "reason": "deadline_expired"}
+        if len(payload) > MAX_COPY_BYTES:
+            return {"dispatch": "rejected", "reason": "text_too_large"}
         try:
             helper = _ClipboardHelper(env)
         except OSError:
-            return "rejected"
+            return {"dispatch": "rejected", "reason": "clipboard_helper_unavailable"}
         try:
             ready = min(deadline, time.monotonic() + _CLIPBOARD_READY_TIMEOUT)
             if not helper.send(b"COPY %d\n" % len(payload) + payload, ready):
-                return "rejected"
+                return {"dispatch": "rejected", "reason": "clipboard_send_failed"}
             if helper.next_event(ready - time.monotonic()) != "READY":
-                return "rejected"
+                return {"dispatch": "rejected", "reason": "clipboard_not_ready"}
             if not helper.owns_selection(deadline):
-                return "rejected"
+                return {"dispatch": "rejected", "reason": "selection_not_owned"}
 
             dispatched_ns = 0
 
@@ -1933,24 +1941,24 @@ class InputBackend:
                 lambda: helper.owns_selection(deadline),
                 before_paste=mark_dispatch,
             )
-            if dispatch != "confirmed":
+            if dispatch["dispatch"] != "confirmed":
                 return dispatch
             try:
                 transfer_deadline = min(deadline, time.monotonic() + _CLIPBOARD_TRANSFER_TIMEOUT)
                 if not helper.send(b"WATCH %d\n" % dispatched_ns, transfer_deadline):
-                    return "uncertain"
+                    return {"dispatch": "uncertain"}
                 if helper.next_event(transfer_deadline - time.monotonic()) != "TRANSFERRED":
-                    return "uncertain"
+                    return {"dispatch": "uncertain"}
                 if not target_unchanged() or not helper.release(require_owned=True, reap=True):
-                    return "uncertain"
+                    return {"dispatch": "uncertain"}
                 if not target_unchanged():
-                    return "uncertain"
+                    return {"dispatch": "uncertain"}
                 with key_fence():
                     if time.monotonic() >= deadline:
-                        return "uncertain"
+                        return {"dispatch": "uncertain"}
             except Exception:
-                return "uncertain"
-            return "confirmed"
+                return {"dispatch": "uncertain"}
+            return {"dispatch": "confirmed"}
         finally:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 helper.release(reap=True)

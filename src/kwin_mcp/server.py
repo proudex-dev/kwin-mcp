@@ -29,6 +29,7 @@ import difflib
 import importlib.metadata
 import inspect
 import json
+import logging
 import operator
 import os
 import re
@@ -1707,6 +1708,14 @@ def _input_receipt(fields: dict[str, str]) -> CallToolResult:
     )
 
 
+def _paste_receipt(fields: dict[str, str]) -> CallToolResult:
+    if fields["dispatch"] == "superseded":
+        fields = {**fields, "reason": "input_superseded"}
+    if "reason" in fields:
+        logging.getLogger(__name__).warning("paste_key refused reason=%s", fields["reason"])
+    return _input_receipt(fields)
+
+
 class KwinServer(MCPServer[dict[str, Any]]):
     """The kwin-mcp MCP server: 29 static tools over one ``AutomationEngine``."""
 
@@ -1902,10 +1911,17 @@ class KwinServer(MCPServer[dict[str, Any]]):
                 if "input_fence" not in arguments and name != "paste_key":
                     return await self._call_tool(name, arguments, context)
                 fields = dict(arguments)
-                generation, token = _fence_fields(fields.pop("input_fence", None))
+                try:
+                    generation, token = _fence_fields(fields.pop("input_fence", None))
+                except ToolError:
+                    if name == "paste_key":
+                        return _paste_receipt({"dispatch": "rejected", "reason": "invalid_fence"})
+                    raise
                 try:
                     self._input_fence.advance(generation, token)
                 except SupersededError:
+                    if name == "paste_key":
+                        return _paste_receipt({"dispatch": "superseded"})
                     return _input_receipt({"dispatch": "superseded"})
                 binding = active_fence.set((self._input_fence, token))
                 try:
@@ -1993,7 +2009,7 @@ class KwinServer(MCPServer[dict[str, Any]]):
         )
 
     async def _paste_key(self, arguments: dict[str, Any]) -> CallToolResult:
-        result = {"dispatch": "rejected"}
+        result = {"dispatch": "rejected", "reason": "invalid_paste_request"}
         required = {"keys", "workspace", "window_id", "deadline", "text"}
         if (
             required <= set(arguments) <= required | {"ref", "input_dir"}
@@ -2005,17 +2021,19 @@ class KwinServer(MCPServer[dict[str, Any]]):
             and all(ord(char) >= 32 and not 127 <= ord(char) < 160 for char in arguments["text"])
             and isinstance(arguments.get("ref", ""), str)
             and type(arguments["deadline"]) in (int, float)
-            and 0 < arguments["deadline"] - time.monotonic() <= 30
         ):
+            now = time.monotonic()
+            if arguments["deadline"] <= now:
+                return _paste_receipt({"dispatch": "rejected", "reason": "deadline_expired"})
+            if not arguments["deadline"] <= now + 30:
+                return _paste_receipt(result)
             try:
                 result = await _on_tool_thread(lambda: self.engine._paste_key(arguments))
             except _ToolThreadSupersededError:
                 result = {"dispatch": "superseded"}
             except _ToolThreadError:
                 result = {"dispatch": "unknown"}
-        return CallToolResult(
-            content=[TextContent(text=result["dispatch"])], structured_content=result
-        )
+        return _paste_receipt(result)
 
     # Resources and completion
 

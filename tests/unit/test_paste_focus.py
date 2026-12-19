@@ -147,3 +147,30 @@ def test_large_tree_keeps_a_finite_full_walk(browser, monkeypatch, seconds_per_n
     monkeypatch.setattr(Node, "get_state_set", delayed)
     monkeypatch.setattr(accessibility.time, "monotonic", lambda: now)
     assert bool(paste_focus(TARGET)) is expected
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "focus_unmapped",
+        "ambiguous_frames",
+        "focus_not_reported",
+        "multiple_focused",
+        "walk_truncated",
+    ],
+)
+def test_worker_reports_only_a_fixed_reason(browser, reason):
+    _, frame, other, field = browser
+    if reason == "ambiguous_frames":
+        other.states.append("active")
+    elif reason == "focus_unmapped":
+        frame.rect = None
+        frame.parent.children = [frame]
+    elif reason == "focus_not_reported":
+        field.states.clear()
+    elif reason == "multiple_focused":
+        frame.children.append(Node("", states=["focused"]))
+    else:
+        frame.children.extend(Node("") for _ in range(20000))
+    reply = accessibility._handle_request({"op": "paste_focus", **TARGET})
+    assert reply == {"ok": True, "result": None, "reason": reason}

@@ -3,28 +3,61 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Any
 
 MAX_BYTES = 1024 * 1024
 READ_CHARS = 32768
 PASTE_WALK_S = 8.0
+FOCUS_REASONS = frozenset(
+    {
+        "focus_ref_stale",
+        "focus_unmapped",
+        "focus_changed",
+        "window_query_failed",
+        "walk_truncated",
+        "frame_changed",
+        "ambiguous_frames",
+        "focus_unreadable",
+        "focus_not_reported",
+        "multiple_focused",
+    }
+)
 
 
-def paste_focus(request: dict[str, Any]) -> str | None:
+@dataclass
+class FocusDiagnostics:
+    reason: str = ""
+    visited: int = 0
+    truncated: str = ""
+    focused: int = 0
+    unreadable: int = 0
+
+
+def paste_focus(request: dict[str, Any], diagnostics: FocusDiagnostics | None = None) -> str | None:
     """Bind or recheck the focused accessible in the authorized window without reading text."""
-    from kwin_mcp.accessibility import _REFS, _Criteria, _resolve_refs, _walk, _WalkLimits
+    from kwin_mcp.accessibility import (
+        _REFS,
+        _Criteria,
+        _resolve_refs,
+        _ScopeUnavailableError,
+        _walk,
+        _WalkLimits,
+    )
 
+    report = diagnostics or FocusDiagnostics()
     window_id = request["window_id"]
     ref = request.get("ref")
     if ref is not None:
         resolved = _resolve_refs([ref], read_text=False, paste_window=window_id)[0]
         info = resolved.info
-        if (
-            resolved.entry is not None
-            and info
-            and info.window_id == window_id
-            and "focused" in info.states
-        ):
+        if resolved.entry is None or not info:
+            report.reason = "focus_ref_stale"
+        elif info.window_id != window_id:
+            report.reason = "focus_unmapped"
+        elif "focused" not in info.states:
+            report.reason = "focus_changed"
+        else:
             return ref
         return None
     # Scan the whole frame to detect a second focused node. Leave IPC headroom
@@ -33,10 +66,26 @@ def paste_focus(request: dict[str, Any]) -> str | None:
     if "deadline" in request:
         budget = min(budget, max(0.0, request["deadline"] - time.monotonic() - 1))
     limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=budget)
-    focused = _walk(_Criteria(states=("focused",)), limits, paste_window=window_id)
-    if limits.truncated or len(focused) != 1 or focused[0].info.window_id != window_id:
+    try:
+        focused = _walk(_Criteria(states=("focused",)), limits, paste_window=window_id)
+    except _ScopeUnavailableError:
+        report.reason = "window_query_failed"
         return None
-    return _REFS.mint(focused[0].entry)
+    report.visited, report.truncated = limits.visited, limits.truncated
+    report.focused, report.unreadable = len(focused), limits.unreadable
+    if limits.truncated:
+        report.reason = "walk_truncated"
+    elif limits.paste_mapping_error:
+        report.reason = limits.paste_mapping_error
+    elif not focused:
+        report.reason = "focus_unreadable" if limits.unreadable else "focus_not_reported"
+    elif len(focused) > 1:
+        report.reason = "multiple_focused"
+    elif focused[0].info.window_id != window_id:
+        report.reason = "focus_unmapped"
+    else:
+        return _REFS.mint(focused[0].entry)
+    return None
 
 
 def edit(request: dict[str, Any]) -> dict[str, Any]:

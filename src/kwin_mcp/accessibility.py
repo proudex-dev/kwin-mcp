@@ -322,10 +322,12 @@ class _WalkLimits:
     # could not be read, for role suggestions.
     roles: set[str] = field(default_factory=set)
     unreadable: int = 0
+    paste_mapping_error: str = ""
 
     def start(self) -> None:
         """Reset the counters and start the clock for a new walk."""
         self.visited, self.truncated = 0, ""
+        self.paste_mapping_error = ""
         self.roles, self.unreadable = set(), 0
         self.deadline = time.monotonic() + self.time_budget_s
 
@@ -455,6 +457,15 @@ def _walk(
             _collect(toplevel, scope, limits, criteria, found)
 
     _apply_stability(mappings_by_app, kwin_before, kwin_error)
+    if paste_window is not None:
+        frames = [frame for mappings in mappings_by_app.values() for frame in mappings]
+        if not any(m.window and m.window["id"] == paste_window for m in frames):
+            if any(m.reason == "windows-changed" for m in frames):
+                limits.paste_mapping_error = "frame_changed"
+            elif any(m.reason in {"ambiguous", "ambiguous-window-match"} for m in frames):
+                limits.paste_mapping_error = "ambiguous_frames"
+            else:
+                limits.paste_mapping_error = "focus_unmapped"
     for item in found:
         _finalize(item.info, item.mapping)
     return found
@@ -1963,9 +1974,13 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "result": resolve_refs([str(ref) for ref in request.get("refs", [])])}
 
     if op == "paste_focus":
-        from kwin_mcp.editable_text import paste_focus
+        from kwin_mcp.editable_text import FocusDiagnostics, paste_focus
 
-        return {"ok": True, "result": paste_focus(request)}
+        diagnostics = FocusDiagnostics()
+        ref = paste_focus(request, diagnostics)
+        if ref is None:
+            return {"ok": True, "result": None, "reason": diagnostics.reason}
+        return {"ok": True, "result": ref}
 
     if op == "edit_text":
         from kwin_mcp.editable_text import edit

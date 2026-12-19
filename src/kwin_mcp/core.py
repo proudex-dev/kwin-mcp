@@ -28,7 +28,7 @@ from typing import Any, Literal
 from xml.etree import ElementTree
 
 from kwin_mcp import progress
-from kwin_mcp.editable_text import PASTE_WALK_S
+from kwin_mcp.editable_text import FOCUS_REASONS, PASTE_WALK_S
 from kwin_mcp.geometry import select_one, select_windows, window_from_kwin
 from kwin_mcp.input import (
     EIS_DISCONNECTED_WARNING,
@@ -178,6 +178,10 @@ _WAYLAND_GLOBAL_PATTERN = re.compile(r"interface: '([^']+)',\s*version:\s*(\d+),
 # range keeps the value exact on its way through JSON and the script's JS numbers.
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
+
+
+class _AtspiTimeoutError(RuntimeError):
+    """A sent worker request exceeded its IPC budget."""
 
 
 class _AtspiRequestNotSentError(RuntimeError):
@@ -742,6 +746,9 @@ class AutomationEngine:
                 except TimeoutError:
                     sent = True
                     last_error = f"AT-SPI2 query timed out after {timeout_s:g}s (op={op})"
+                    if not retry and op == "paste_focus":
+                        self._teardown_atspi_worker()
+                        raise _AtspiTimeoutError(last_error) from None
                 except EOFError as exc:
                     sent = True
                     last_error = f"AT-SPI2 query failed: {exc}"
@@ -2192,20 +2199,30 @@ class AutomationEngine:
         chord = fields["keys"]
         deadline = fields["deadline"]
 
+        reason = "input_unavailable"
+
         def window_is_focused() -> bool:
+            nonlocal reason
+            reason = "window_query_failed"
             reply = self._run_kwin_query({"op": "window_snapshot"})
-            view = reply["result"] if reply["ok"] else {}
+            if not reply["ok"]:
+                return False
+            view = reply["result"]
+            reason = "window_not_focused"
             return (view.get("current"), view.get("active")) == (
                 fields["workspace"],
                 fields["window_id"],
             )
 
         def focus_ref(ref: str | None) -> str | None:
+            nonlocal reason
             seconds = deadline - time.monotonic()
             if seconds <= 0:
+                reason = "deadline_expired"
                 return None
-            return self._atspi_result(
-                self._run_atspi(
+            reason = "atspi_unavailable"
+            try:
+                reply = self._run_atspi(
                     "paste_focus",
                     retry=False,
                     timeout_s=min(PASTE_WALK_S + 1 if ref is None else 2, seconds),
@@ -2213,28 +2230,46 @@ class AutomationEngine:
                     window_id=fields["window_id"],
                     ref=ref,
                 )
+            except _AtspiTimeoutError:
+                reason = "atspi_timeout"
+                return None
+            result = self._atspi_result(reply)
+            # Never propagate free-form worker data to the log or gateway.
+            detail = reply.get("reason")
+            reason = (
+                detail if isinstance(detail, str) and detail in FOCUS_REASONS else "focus_changed"
             )
+            return result
 
         try:
             inp, _warnings = self._input_prologue()
+            reason = "keys_held"
             inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
-            if time.monotonic() >= deadline or not window_is_focused():
-                return {"dispatch": "rejected"}
+            if time.monotonic() >= deadline:
+                return {"dispatch": "rejected", "reason": "deadline_expired"}
+            if not window_is_focused():
+                return {"dispatch": "rejected", "reason": reason}
             ref = focus_ref(fields.get("ref"))
             if not ref:
-                return {"dispatch": "rejected"}
+                return {"dispatch": "rejected", "reason": reason}
+            reason = "session_unavailable"
             env = self._session_env()
 
             def target_unchanged() -> bool:
-                return window_is_focused() and focus_ref(ref) == ref
+                try:
+                    return window_is_focused() and focus_ref(ref) == ref
+                except Exception:
+                    return False
 
         except Exception:
-            return {"dispatch": "rejected"}
+            return {"dispatch": "rejected", "reason": reason}
         try:
-            dispatch = inp.paste_offer(fields["text"], env, chord, deadline, target_unchanged)
+            receipt = inp.paste_offer(fields["text"], env, chord, deadline, target_unchanged)
         except Exception:
-            dispatch = "unknown"
-        return {"dispatch": dispatch}
+            return {"dispatch": "unknown"}
+        if receipt.get("reason") == "target_changed":
+            receipt["reason"] = reason
+        return receipt
 
     def keyboard_press(self, keys: KeyChord, capture: Capture | None = None) -> KeyboardPressResult:
         """Press and release one key or chord, e.g. "Return" or "ctrl+shift+t"."""

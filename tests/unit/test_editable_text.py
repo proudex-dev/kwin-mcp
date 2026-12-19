@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from mcp.types import CallToolResult
 
 from kwin_mcp import accessibility
 from kwin_mcp import input as inputs
@@ -194,9 +195,16 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
         "ref": "e1.1",
     }
     ctrl, vee = inputs.chord_keycodes(request["keys"])
-    assert engine._paste_key(request) == {
-        "dispatch": "confirmed" if disturbance == "none" else "rejected"
+    reasons = {
+        "window": "window_not_focused",
+        "deadline": "deadline_expired",
+        "field": "focus_changed",
     }
+    assert engine._paste_key(request) == (
+        {"dispatch": "confirmed"}
+        if disturbance == "none"
+        else {"dispatch": "rejected", "reason": reasons[disturbance]}
+    )
     expected = (
         [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
         if disturbance == "none"
@@ -271,7 +279,11 @@ def test_cancelled_offer_never_confirms(monkeypatch, cancellation):
     )
     dispatch = inp.paste_offer("fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: focused)
     rejected = cancellation in {"before_v", "focus_during_ownership"}
-    assert dispatch == (
+    if rejected:
+        assert dispatch["reason"] == (
+            "selection_not_owned" if cancellation == "before_v" else "target_changed"
+        )
+    assert dispatch["dispatch"] == (
         "rejected" if rejected else "confirmed" if cancellation == "none" else "uncertain"
     )
     assert keys == (
@@ -301,7 +313,7 @@ def test_fence_advance_supersedes_an_in_flight_paste_and_restart_rejects_it(monk
         return True
 
     def paste_key(fields):
-        return {"dispatch": inp.guarded_paste_key(fields["keys"], fields["deadline"], guard)}
+        return inp.guarded_paste_key(fields["keys"], fields["deadline"], guard)
 
     monkeypatch.setattr(engine, "_paste_key", paste_key)
 
@@ -324,15 +336,20 @@ def test_fence_advance_supersedes_an_in_flight_paste_and_restart_rejects_it(monk
             assert advanced.structured_content == {**binding, "token": "2"}
         finally:
             resume.set()
-        assert (await original).structured_content == {"dispatch": "superseded"}
+        assert (await original).structured_content == {
+            "dispatch": "superseded",
+            "reason": "input_superseded",
+        }
         assert keys == ([(ctrl, 1), (ctrl, 0)] if paused == "before_v" else [])
         keys.clear()
         assert (await server.call_tool("paste_key", fields)).structured_content == {
-            "dispatch": "superseded"
+            "dispatch": "superseded",
+            "reason": "input_superseded",
         }
         restarted = build_server(engine=engine)
         assert (await restarted.call_tool("paste_key", fields)).structured_content == {
-            "dispatch": "superseded"
+            "dispatch": "superseded",
+            "reason": "input_superseded",
         }
         replacement = await restarted.call_tool(
             "input_fence", {**binding, "token": "3", "drain": True}
@@ -342,3 +359,84 @@ def test_fence_advance_supersedes_an_in_flight_paste_and_restart_rejects_it(monk
         assert keys == []
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "failure", ["clipboard_not_ready", "selection_not_owned", "clipboard_send_failed"]
+)
+def test_offer_refusal_identifies_failed_guard(monkeypatch, failure):
+    helper = SimpleNamespace(
+        send=lambda *_: failure != "clipboard_send_failed",
+        next_event=lambda *_: None if failure == "clipboard_not_ready" else "READY",
+        owns_selection=lambda *_: False,
+        release=lambda **_: True,
+    )
+    monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _: helper)
+    inp = object.__new__(inputs.InputBackend)
+    assert inp.paste_offer("fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: True) == {
+        "dispatch": "rejected",
+        "reason": failure,
+    }
+
+
+def test_paste_focus_failure_reaches_structured_result_and_log(monkeypatch, caplog):
+    engine = AutomationEngine()
+    server = build_server(engine=engine)
+    inp = SimpleNamespace(check_not_held=lambda *a, **kw: None)
+    monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
+    monkeypatch.setattr(
+        engine, "_run_kwin_query", lambda _: {"ok": True, "result": {"current": "d", "active": "w"}}
+    )
+    calls = []
+
+    def focus(op, **kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "result": None, "reason": "walk_truncated"}
+
+    monkeypatch.setattr(engine, "_run_atspi", focus)
+
+    async def exercise():
+        info = await server.call_tool("input_fence", {})
+        assert isinstance(info, CallToolResult) and info.structured_content
+        fields = {
+            "input_fence": {"generation": info.structured_content["generation"], "token": "1"},
+            "keys": "ctrl+v",
+            "workspace": "d",
+            "window_id": "w",
+            "text": "private_fixture",
+            "deadline": time.monotonic() + 15,
+        }
+        return await server.call_tool("paste_key", fields)
+
+    result = asyncio.run(exercise())
+    assert result.structured_content == {"dispatch": "rejected", "reason": "walk_truncated"}
+    assert "walk_truncated" in caplog.text and "private_fixture" not in caplog.text
+    assert 8 < calls[0]["timeout_s"] <= 9
+
+
+def test_invalid_paste_fence_and_expired_deadline_are_diagnosed(caplog):
+    server = build_server()
+
+    async def exercise():
+        invalid = await server.call_tool("paste_key", {})
+        assert isinstance(invalid, CallToolResult)
+        assert invalid.structured_content == {"dispatch": "rejected", "reason": "invalid_fence"}
+        info = await server.call_tool("input_fence", {})
+        assert isinstance(info, CallToolResult) and info.structured_content
+        expired = await server.call_tool(
+            "paste_key",
+            {
+                "input_fence": {"generation": info.structured_content["generation"], "token": "1"},
+                "keys": "ctrl+v",
+                "workspace": "d",
+                "window_id": "w",
+                "text": "private_fixture",
+                "deadline": 0,
+            },
+        )
+        assert isinstance(expired, CallToolResult)
+        assert expired.structured_content == {"dispatch": "rejected", "reason": "deadline_expired"}
+
+    asyncio.run(exercise())
+    assert "invalid_fence" in caplog.text and "deadline_expired" in caplog.text
+    assert "private_fixture" not in caplog.text
