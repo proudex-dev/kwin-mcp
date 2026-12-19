@@ -1502,9 +1502,10 @@ def _drain_activation_events() -> None:
         raise ActivationRefusedError("activation_conflict")
 
 
-def _prepare_activation(target: str, deadline: float | None = None) -> bool:
+def _prepare_activation(
+    target: str, deadline: float | None = None, expected: list[str | None] | None = None
+) -> bool:
     """Budget discovery and the fallback walk together, inside the IPC deadline."""
-    _ACTIVATION.reset()
     try:
         limits = _WalkLimits(time_budget_s=1.0)
         limits.start()
@@ -1515,8 +1516,16 @@ def _prepare_activation(target: str, deadline: float | None = None) -> bool:
             return False
         windows, error = _kwin_windows(remaining)
         window = next(w for w in windows if w["id"] == target)
+        if not error and window["active"] and target == _ACTIVATION.target:
+            # A no-op cannot mint a fresh timestamp, or erase an existing one.
+            return False
+        _ACTIVATION.reset()
         if error or window["active"] or window["pid"] <= 0:
             return False
+        if expected is not None:
+            active = [w["id"] for w in windows if w["active"]]
+            if active != ([] if expected[1] is None else [expected[1]]):
+                return False
         if not any(w["pid"] == window["pid"] and w["id"] != target for w in windows):
             return False
         if not limits.admit():
@@ -1539,6 +1548,7 @@ def _prepare_activation(target: str, deadline: float | None = None) -> bool:
         matching = _candidates(frames, pids, window, limits)
         if len(matching) < 2 or not _ACTIVATION.subscribe(Atspi):
             return False
+        from_peer = any(w["active"] and _candidates(matching, pids, w, limits) for w in windows)
         candidates = [
             frame
             for frame in matching
@@ -1548,7 +1558,9 @@ def _prepare_activation(target: str, deadline: float | None = None) -> bool:
             _drain_activation_events()
             if time.monotonic() >= limits.deadline:
                 return False
-            _ACTIVATION.arm(target, window["pid"], app, candidates)
+            _ACTIVATION.arm(
+                target, window["pid"], app, candidates, matching=matching, from_peer=from_peer
+            )
             return True
     except Exception:
         _ACTIVATION.reset()
@@ -2289,7 +2301,9 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     if op == "prepare_activation":
         return {
             "ok": True,
-            "result": _prepare_activation(request["window_id"], request.get("deadline")),
+            "result": _prepare_activation(
+                request["window_id"], request.get("deadline"), request.get("expected")
+            ),
         }
 
     if op == "confirm_activation":

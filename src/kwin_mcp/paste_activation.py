@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 EVENT_WINDOW_S = 2.0
-MAX_AGE_S = 30.0
+MAX_AGE_S = 180.0
 _MAX_EVENTS = 128
 _KINDS = (
     "window:activate",
@@ -43,6 +43,8 @@ class ActivationTracker:
         self.events: list[tuple[float, str, Any, bool]] = []
         self.invalid = False
         self.candidates: list[Any] = []
+        self.matching: tuple[Any, ...] = ()
+        self.from_peer = False
 
     def reset(self) -> None:
         self.epoch += 1
@@ -51,6 +53,8 @@ class ActivationTracker:
         self.confirmed = None
         self.events.clear()
         self.candidates.clear()
+        self.matching = ()
+        self.from_peer = False
         self.invalid = False
 
     def subscribe(self, atspi: Any) -> bool:
@@ -59,10 +63,21 @@ class ActivationTracker:
             self.subscribed = all(self.listener.register(kind) for kind in _KINDS)
         return self.subscribed
 
-    def arm(self, target: str, pid: int, app: Any, candidates: list[Any]) -> None:
+    def arm(
+        self,
+        target: str,
+        pid: int,
+        app: Any,
+        candidates: list[Any],
+        *,
+        matching: list[Any] | None = None,
+        from_peer: bool = False,
+    ) -> None:
         self.owner = pid, app
         self.started = time.monotonic()
         self.candidates = candidates
+        self.matching = tuple(matching if matching is not None else candidates)
+        self.from_peer = from_peer
         self.target = target
 
     def receive(self, event: Any) -> None:
@@ -98,7 +113,10 @@ class ActivationTracker:
             raise ActivationRefusedError("activation_conflict")
         if not 0 <= time.monotonic() - stamp <= MAX_AGE_S:
             raise ActivationRefusedError("activation_expired")
+        if self.matching != tuple(candidates):
+            raise ActivationRefusedError("activation_mismatch")
         frame = None
+        departed = False
         seen: set[str] = set()
         for received, kind, source, positive in self.events:
             if received <= stamp or kind == "object:state-changed:focused":
@@ -106,7 +124,14 @@ class ActivationTracker:
             if not positive:
                 if frame is not None:
                     raise ActivationRefusedError("activation_conflict")
+                if source in self.matching:
+                    departed = True
                 continue
+            # A delayed peer activation plus stale peer focus can agree with
+            # each other. Require the previous twin to depart first. The
+            # contradiction check below also excludes a loss on the winner.
+            if self.from_peer and not departed:
+                raise ActivationRefusedError("activation_missing")
             if received - stamp > EVENT_WINDOW_S:
                 raise ActivationRefusedError("activation_expired")
             # Chrome can send both notifications for one activation. A second

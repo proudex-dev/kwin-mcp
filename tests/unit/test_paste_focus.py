@@ -33,7 +33,7 @@ def browser(monkeypatch, request):
         tracker = accessibility.ActivationTracker()
         monkeypatch.setattr(accessibility, "_ACTIVATION", tracker)
         now = accessibility.time.monotonic()
-        tracker.arm("target", 42, app, [frame, other, app.children[-1]])
+        tracker.arm("target", 42, app, list(app.children))
         tracker.started = now - 0.2
         tracker.confirm("target", now - 0.1)
         tracker.receive(SimpleNamespace(type="window:activate", source=frame))

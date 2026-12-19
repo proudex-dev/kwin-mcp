@@ -1689,7 +1689,9 @@ class AutomationEngine:
             current_desktop_id=result.get("current"),
         )
 
-    def _prepare_activation(self, target: str, deadline: float) -> bool:
+    def _prepare_activation(
+        self, target: str, deadline: float, expected: list[str | None] | None = None
+    ) -> bool:
         # A missing accessibility bus must not prevent ordinary window activation.
         timeout = min(2.0, deadline - time.monotonic())
         if timeout <= 0:
@@ -1702,6 +1704,7 @@ class AutomationEngine:
                     retry=False,
                     timeout_s=timeout,
                     deadline=time.monotonic() + timeout * 0.7,
+                    expected=expected,
                 ).get("result")
                 is True
             )
@@ -1723,7 +1726,7 @@ class AutomationEngine:
         """Bracket a single compositor CAS on the same engine that owns paste_key."""
         self._require_control()
         target, deadline = fields["window_id"], fields["deadline"]
-        prepared = self._prepare_activation(target, deadline)
+        prepared = self._prepare_activation(target, deadline, fields["expected"])
         if time.monotonic() >= deadline:
             return {"dispatch": "refused"}
         reply = self._run_kwin_query({"op": "activate_cas", **fields})
