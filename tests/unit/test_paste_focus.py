@@ -104,3 +104,29 @@ def test_frame_change_during_walk_invalidates_mapping(browser, monkeypatch):
 
     monkeypatch.setattr(accessibility, "_kwin_windows", iter(snapshots()).__next__)
     assert paste_focus(TARGET) is None
+
+
+def test_first_active_frame_with_focus_is_insufficient(browser):
+    _, frame, _, _ = browser
+    # The first active frame matches the target and has the only focused field.
+    frame.parent.children[-1].states.append("active")
+    assert paste_focus(TARGET) is None
+
+
+def test_failed_second_frame_read_preserves_refs(browser, monkeypatch):
+    windows, frame, *_ = browser
+    ref = paste_focus(TARGET)
+    assert ref
+
+    def unavailable():
+        raise RuntimeError("frame vanished")
+
+    def snapshots():
+        yield windows, ""
+        patch.setattr(frame, "get_name", unavailable)
+        yield windows, ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(accessibility, "_kwin_windows", iter(snapshots()).__next__)
+        assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus({**TARGET, "ref": ref}) == ref

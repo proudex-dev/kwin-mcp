@@ -1384,16 +1384,20 @@ def _active_paste_mapping(
         return None
 
     def verify(after: list[KWinWindow]) -> bool:
-        if [w["id"] for w in after if w["active"]] != [target]:
+        try:
+            if [w["id"] for w in after if w["active"]] != [target]:
+                return False
+            current = _toplevels(app)
+            selected = active_index(current)
+            return (
+                selected is not None
+                and current[selected] == frame
+                and frame.get_name() == name
+                and _window_rect(frame) == rect
+            )
+        except Exception:
+            # A disappearing frame invalidates this binding, not the worker generation.
             return False
-        current = _toplevels(app)
-        selected = active_index(current)
-        return (
-            selected is not None
-            and current[selected] == frame
-            and frame.get_name() == name
-            and _window_rect(frame) == rect
-        )
 
     return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
 
