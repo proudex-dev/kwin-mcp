@@ -460,7 +460,7 @@ def _walk(
             continue
         for toplevel, mapping in selected:
             if mapping.focused is not None:
-                # The event path has already scanned every matching subtree.
+                # The identical-frame path has already scanned every matching subtree.
                 node, depth = mapping.focused
                 try:
                     info = _extract_info(node, depth, None)
@@ -1481,7 +1481,7 @@ def _prepare_activation(target: str) -> bool:
     return False
 
 
-def _event_paste_mapping(
+def _identical_paste_mapping(
     app: _AccessibleApp,
     pids: frozenset[int],
     children: list[Any],
@@ -1492,6 +1492,15 @@ def _event_paste_mapping(
     target = window["id"]
 
     def current_evidence() -> Evidence:
+        # Only native toolkits known to publish active frame state can use
+        # this signal. A stale active bit must never bypass the browser barrier.
+        toolkit = getattr(app, "get_toolkit_name", lambda: "")() or ""
+        if toolkit.casefold() in {"qt", "gtk", "gtk+"}:
+            active = [top for top in children if "active" in _fresh_states(top)]
+            if len(active) == 1:
+                return Evidence(0, 0, active[0], tuple(candidates))
+            if active:
+                raise ActivationRefusedError("activation_conflict")
         _drain_activation_events()
         return _ACTIVATION.evidence(target, window["pid"], app, candidates)
 
@@ -1592,15 +1601,14 @@ def _active_paste_mapping(
     if len(active) != 1 or active[0]["id"] != target:
         return None
     candidates = _candidates(children, pids, active[0])
-    # Active state alone can lag on a twin. Retain the previous active-state
-    # check only for a distinct target poisoned by ambiguity among siblings.
+    # Recheck uniqueness and focus ancestry on both identical-frame paths.
     if len(candidates) > 1 or any(
         (rect := _window_rect(f)) is not None
         and _match_toplevel(pids, f.get_name() or "", rect, kwin)[1] == "ambiguous"
         for f in candidates
     ):
         try:
-            return _event_paste_mapping(app, pids, children, active[0], candidates, limits)
+            return _identical_paste_mapping(app, pids, children, active[0], candidates, limits)
         except ActivationRefusedError:
             raise
         except Exception:

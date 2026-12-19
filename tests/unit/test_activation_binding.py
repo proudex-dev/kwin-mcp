@@ -133,15 +133,40 @@ def test_refuse_incomplete_or_contradictory_evidence(twins, case, reason):
     assert worker("paste_focus") == {"ok": True, "result": None, "reason": reason}
 
 
-def test_active_state_alone_cannot_rescue_identical_target(monkeypatch):
-    field = Node("", "entry", states=["focused"])
-    frame = Node("Shared", "frame", RECT, [field], states=["active", "showing"])
-    app = Node("", "application", children=[frame, Node("Shared", "frame", RECT)], pid=42)
-    windows = [
-        kwin_window(42, name, "Shared", list(RECT), active=name == "target")
-        for name in ("peer", "target")
-    ]
-    install(monkeypatch, [app], windows)
+@pytest.mark.parametrize("toolkit", ["Chrome", "Chromium", "unknown"])
+def test_active_state_alone_cannot_rescue_identical_target(twins, monkeypatch, toolkit):
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    twins.frame.states.append("active")
+    twins.windows[1]["active"] = True
+    twins.field.states.append("focused")
+    assert worker("paste_focus")["result"] is None
+
+
+@pytest.mark.parametrize("toolkit", ["Qt", "GTK", "gtk+"])
+@pytest.mark.parametrize("change", ["active", "focus", "multiple", "moved", "missing_peer"])
+def test_native_active_state_binds_without_event_and_is_rechecked(
+    twins, monkeypatch, toolkit, change
+):
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    twins.frame.states.append("active")
+    twins.windows[1]["active"] = True
+    twins.field.states.append("focused")
+    ref = worker("paste_focus")["result"]
+    assert ref
+    assert worker("paste_focus", ref=ref)["result"] == ref
+    info = ax._resolve_refs([ref])[0].info
+    assert info is not None and info.window_id is None
+    if change == "active":
+        twins.frame.states.remove("active")
+    elif change == "focus":
+        twins.peer_field.states.append("focused")
+    elif change == "multiple":
+        twins.peer.states.append("active")
+    elif change == "moved":
+        twins.field.parent = twins.peer
+    else:
+        twins.app.children.pop(0)
+    assert worker("paste_focus", ref=ref)["result"] is None
     assert worker("paste_focus")["result"] is None
 
 
