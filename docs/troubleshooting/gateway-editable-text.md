@@ -31,34 +31,44 @@ keys it already pressed. The recovery acknowledgment can also wait for the
 tool thread to drain. Requests addressed to a previous backend generation
 are rejected before dispatch, including after a restart.
 
-## Identical browser windows
+## Identical windows
 
-For private paste into identical frames, first switch to the exact window
-through `window_focus` on the same server. The AT-SPI worker subscribes and
-samples matching frames before activation. The eventual frame must have
-lacked both activation and focused descendants in that sample. Preparation
-has a one-second scan budget. Missing evidence leaves window activation
-available and prevents the identical-frame paste.
+The matching workstation-mcp gateway routes exact window focus and the
+activation after app launch through private `window_focus_cas` on the same
+keep-alive server as `paste_key`. A gateway that runs its own KWin script
+cannot establish this evidence. An older backend without this entry must
+refuse gateway focus. The public `window_focus` tool still works directly.
 
-KWin must change the active window to the target in the activation script
-and confirm it on readback. The worker accepts `window:activate` or positive
-`object:state-changed:active` on the frame strictly after the compositor
-reply timestamp and within two seconds. Both clocks are host monotonic.
-The evidence expires 30 seconds after that reply, including during a paste.
-A no-op activation, worker restart, conflicting transition, or event buffer
-overflow cannot establish a binding. A focused event alone never suffices.
+The gateway sends the target ID, expected desktop and active ID (possibly
+null), and a host-monotonic deadline. One KWin script checks the deadline
+and expected pair before assigning the target. Only a matching readback
+returns a confirmed focus pair. A mismatch or refusal makes no assignment.
+A missing reply leaves the outcome unknown. Never replay the mutation.
 
-Exactly one focused descendant across the matching subtrees must belong to
-the event source. The worker checks the parent chain, frame state, caption,
-geometry, process membership and two KWin snapshots. It pins the activation
-generation, event revision, candidate frames and focused object to the ref.
-Each recheck repeats the state scan with a 1.5-second budget inside the
-two-second IPC limit, including before Ctrl and before V. Incomplete scans
-refuse. An IPC timeout discards the worker and invalidates its refs.
+For a browser with identical frames, switch from another window. The worker
+samples matching frames before the switch. The eventual frame must have
+lacked both activation and focused descendants in that sample. A unique
+candidate skips the subtree scan. Preparation budgets one second including
+discovery. A late preparation reply is discarded without resetting the worker.
 
-A distinct target affected only by ambiguous siblings keeps the existing
-single-active-frame check. Ordinary queries, actions and explicit-element
-inspection retain conservative window matching.
+KWin must change the active window to the target and confirm it on readback.
+The worker requires a frame activation or positive active-state event strictly
+after the script reply and within two seconds. When switching from an
+identical peer, another matching frame must first report deactivation or
+loss of active state after the reply. A focused event alone never suffices.
+Re-focusing an active target preserves existing evidence without renewing
+its three-minute lifetime. Worker replacement, contradictory transitions,
+changed candidates or an incomplete event history prevent reuse.
+
+Qt and GTK can instead supply a single live, showing active frame on both
+observations. Chrome and unknown toolkits still need the event evidence.
+Both paths require exactly one focused descendant across matching subtrees,
+in the selected frame. The worker checks ancestry, process, geometry and
+both KWin snapshots. It pins the frame, focused object and evidence to the
+ref. Each recheck, including before Ctrl and V, uses one Collection query
+per supported frame, with a bounded walk when unavailable. Incomplete
+walks refuse. Ordinary queries, actions and explicit-element inspection
+retain conservative window matching.
 
 KWin and AT-SPI have no shared surface identifier. Receipt time cannot prove
 event generation time. Delayed or missing signals can cause refusals, and
