@@ -16,7 +16,7 @@ def paste_focus(request: dict[str, Any]) -> str | None:
     window_id = request["window_id"]
     ref = request.get("ref")
     if ref is not None:
-        resolved = _resolve_refs([ref], read_text=False)[0]
+        resolved = _resolve_refs([ref], read_text=False, paste_window=window_id)[0]
         info = resolved.info
         if (
             resolved.entry is not None
@@ -27,7 +27,7 @@ def paste_focus(request: dict[str, Any]) -> str | None:
             return ref
         return None
     limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=1)
-    focused = _walk(_Criteria(states=("focused",)), limits)
+    focused = _walk(_Criteria(states=("focused",)), limits, paste_window=window_id)
     if limits.truncated or len(focused) != 1 or focused[0].info.window_id != window_id:
         return None
     return _REFS.mint(focused[0].entry)
