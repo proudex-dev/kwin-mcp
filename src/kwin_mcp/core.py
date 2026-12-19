@@ -1724,7 +1724,10 @@ class AutomationEngine:
 
     def _window_focus_cas(self, fields: dict[str, Any]) -> dict[str, Any]:
         """Bracket a single compositor CAS on the same engine that owns paste_key."""
-        self._require_control()
+        try:
+            self._require_control()
+        except RuntimeError:
+            return {"dispatch": "refused"}
         target, deadline = fields["window_id"], fields["deadline"]
         prepared = self._prepare_activation(target, deadline, fields["expected"])
         if time.monotonic() >= deadline:

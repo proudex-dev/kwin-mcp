@@ -142,3 +142,18 @@ def test_invalid_cas_refused_before_dispatch(bad):
     reply = asyncio.run(server.call_tool("window_focus_cas", request() | bad))
     assert isinstance(reply, CallToolResult)
     assert reply.structured_content == {"dispatch": "refused"}
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_no_session_refuses_cas_without_backend_calls(monkeypatch, fenced):
+    server = build_server()
+    calls = []
+    monkeypatch.setattr(server.engine, "_run_atspi", lambda op, **kw: calls.append(op))
+    monkeypatch.setattr(server.engine, "_run_kwin_query", lambda req: calls.append(req["op"]))
+    fields = request()
+    if fenced:
+        fence = asyncio.run(server.call_tool("input_fence", {}))
+        fields["input_fence"] = {"generation": fence.structured_content["generation"], "token": "5"}
+    reply = asyncio.run(server.call_tool("window_focus_cas", fields))
+    assert calls == []
+    assert reply.structured_content == {"dispatch": "refused"}
