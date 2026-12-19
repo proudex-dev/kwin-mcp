@@ -1,0 +1,176 @@
+"""Window-bound paste with multiple same-process browser frames."""
+
+import pytest
+
+from kwin_mcp import accessibility
+from kwin_mcp.editable_text import paste_focus
+
+from ._atspi_tree import Node, install, kwin_window
+
+RECT = (0, 0, 800, 600)
+TARGET = {"window_id": "target"}
+
+
+@pytest.fixture(params=["duplicate", "sibling"])
+def browser(monkeypatch, request):
+    field = Node("Field", "entry", states=["focused"])
+    name = "Shared" if request.param == "duplicate" else "Unique"
+    frame = Node(name, "frame", RECT, [field], states=["active", "showing"])
+    other = Node("Shared", "frame", RECT)
+    app = Node(
+        "Browser", "application", children=[other, frame, Node("Shared", "frame", RECT)], pid=42
+    )
+    windows = [
+        kwin_window(42, "other", "Shared", list(RECT)),
+        kwin_window(42, "target", name, list(RECT), active=True),
+        kwin_window(42, "third", "Shared", list(RECT)),
+    ]
+    windows[1]["desktops"] = ["d4"]
+    install(monkeypatch, [app], windows)
+    return windows, frame, other, field
+
+
+def test_only_paste_can_bind_and_recheck_the_active_frame(browser):
+    ref = paste_focus(TARGET)
+    assert ref
+    assert paste_focus({**TARGET, "ref": ref}) == ref
+    assert paste_focus({"window_id": "other"}) is None
+    info = accessibility._resolve_refs([ref])[0].info
+    assert info is not None and info.window_id is None
+    assert not accessibility._walk(
+        accessibility._Criteria(states=("focused",)),
+        accessibility._WalkLimits(windows=frozenset({"target"})),
+    )
+
+
+@pytest.mark.parametrize("change", ["field", "frame", "kwin", "stale"])
+def test_recheck_never_rebinds_on_focus_loss(browser, change):
+    windows, frame, other, field = browser
+    ref = paste_focus(TARGET)
+    assert ref
+    if change == "field":
+        field.states.clear()
+    elif change == "frame":
+        frame.states.clear()
+        other.states.append("active")
+    elif change == "kwin":
+        windows[1]["active"] = False
+        windows[0]["active"] = True
+    else:
+        field.states.append("defunct")
+    assert paste_focus({**TARGET, "ref": ref}) is None
+
+
+@pytest.mark.parametrize(
+    "failure", ["inactive", "multiple", "size", "caption", "unnamed", "fields", "kwin", "hidden"]
+)
+def test_ambiguous_paste_requires_independent_active_and_focus_evidence(browser, failure):
+    windows, frame, other, _ = browser
+    if failure == "inactive":
+        frame.states.clear()
+    elif failure == "multiple":
+        other.states.append("active")
+    elif failure == "size":
+        frame.rect = (0, 0, 600, 400)
+    elif failure == "caption":
+        frame.name = "Unrelated"
+    elif failure == "unnamed":
+        frame.name = ""
+    elif failure == "hidden":
+        frame.states.remove("showing")
+    elif failure == "fields":
+        frame.children.append(Node("Other", "entry", states=["focused"]))
+    else:
+        windows[0]["active"] = True
+    assert paste_focus(TARGET) is None
+
+
+def test_activation_change_during_walk_invalidates_mapping(browser, monkeypatch):
+    windows, *_ = browser
+    after = [dict(w, active=w["id"] == "other") for w in windows]
+    snapshots = iter((windows, after))
+    monkeypatch.setattr(accessibility, "_kwin_windows", lambda: (next(snapshots), ""))
+    assert paste_focus(TARGET) is None
+
+
+def test_frame_change_during_walk_invalidates_mapping(browser, monkeypatch):
+    windows, frame, other, _ = browser
+
+    def snapshots():
+        yield windows, ""
+        frame.states.clear()
+        other.states.append("active")
+        yield windows, ""
+
+    monkeypatch.setattr(accessibility, "_kwin_windows", iter(snapshots()).__next__)
+    assert paste_focus(TARGET) is None
+
+
+def test_first_active_frame_with_focus_is_insufficient(browser):
+    _, frame, _, _ = browser
+    # The first active frame matches the target and has the only focused field.
+    frame.parent.children[-1].states.append("active")
+    assert paste_focus(TARGET) is None
+
+
+def test_failed_second_frame_read_preserves_refs(browser, monkeypatch):
+    windows, frame, *_ = browser
+    ref = paste_focus(TARGET)
+    assert ref
+
+    def unavailable():
+        raise RuntimeError("frame vanished")
+
+    def snapshots():
+        yield windows, ""
+        patch.setattr(frame, "get_name", unavailable)
+        yield windows, ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(accessibility, "_kwin_windows", iter(snapshots()).__next__)
+        assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus({**TARGET, "ref": ref}) == ref
+
+
+@pytest.mark.parametrize("seconds_per_node, expected", [(0.00035, True), (0.0006, False)])
+def test_large_tree_keeps_a_finite_full_walk(browser, monkeypatch, seconds_per_node, expected):
+    _, frame, _, field = browser
+    frame.children = [Node("") for _ in range(18000)] + [field]
+    now = 0.0
+    original = Node.get_state_set
+
+    def delayed(node):
+        nonlocal now
+        now += seconds_per_node
+        return original(node)
+
+    monkeypatch.setattr(Node, "get_state_set", delayed)
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: now)
+    assert bool(paste_focus(TARGET)) is expected
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "focus_unmapped",
+        "ambiguous_frames",
+        "focus_not_reported",
+        "multiple_focused",
+        "walk_truncated",
+    ],
+)
+def test_worker_reports_only_a_fixed_reason(browser, reason):
+    _, frame, other, field = browser
+    if reason == "ambiguous_frames":
+        other.states.append("active")
+    elif reason == "focus_unmapped":
+        frame.rect = None
+        frame.parent.children = [frame]
+    elif reason == "focus_not_reported":
+        field.states.clear()
+    elif reason == "multiple_focused":
+        frame.children.append(Node("", states=["focused"]))
+    else:
+        frame.children.extend(Node("") for _ in range(20000))
+    reply = accessibility._handle_request({"op": "paste_focus", **TARGET})
+    assert reply == {"ok": True, "result": None, "reason": reason}

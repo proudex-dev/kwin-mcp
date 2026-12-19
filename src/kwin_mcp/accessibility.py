@@ -104,6 +104,7 @@ class _WindowMapping:
     rect: tuple[int, int, int, int] | None = None
     offset: tuple[int, int] | None = None
     anchor: tuple[int, int] | None = None
+    verify_active: Callable[[list[KWinWindow]], bool] | None = None
 
 
 # Shared mapping for elements that are not windows at all (the application
@@ -321,10 +322,12 @@ class _WalkLimits:
     # could not be read, for role suggestions.
     roles: set[str] = field(default_factory=set)
     unreadable: int = 0
+    paste_mapping_error: str = ""
 
     def start(self) -> None:
         """Reset the counters and start the clock for a new walk."""
         self.visited, self.truncated = 0, ""
+        self.paste_mapping_error = ""
         self.roles, self.unreadable = set(), 0
         self.deadline = time.monotonic() + self.time_budget_s
 
@@ -379,7 +382,9 @@ def _owns_window(app: Atspi.Accessible, kwin: list[KWinWindow], pids: frozenset[
     return pid > 0 and not _window_pids(pid, kwin).isdisjoint(pids)
 
 
-def _walk(criteria: _Criteria, limits: _WalkLimits) -> list[_Found]:
+def _walk(
+    criteria: _Criteria, limits: _WalkLimits, *, paste_window: str | None = None
+) -> list[_Found]:
     """One filtered pre-order walk from the application nodes (depth 0).
 
     Elements deeper than ``limits.max_depth`` are not visited, and the walk
@@ -424,7 +429,9 @@ def _walk(criteria: _Criteria, limits: _WalkLimits) -> list[_Found]:
         selected: list[tuple[Atspi.Accessible, _WindowMapping]] = []
         if scoped or limits.allows_depth(1):
             try:
-                pids, mappings, toplevels = _resolve_app(app, kwin_before, kwin_error)
+                pids, mappings, toplevels = _resolve_app(
+                    app, kwin_before, kwin_error, paste_window=paste_window
+                )
             except Exception:
                 # Unscoped, the application node is still listed without its windows.
                 limits.unreadable += 1
@@ -450,6 +457,15 @@ def _walk(criteria: _Criteria, limits: _WalkLimits) -> list[_Found]:
             _collect(toplevel, scope, limits, criteria, found)
 
     _apply_stability(mappings_by_app, kwin_before, kwin_error)
+    if paste_window is not None:
+        frames = [frame for mappings in mappings_by_app.values() for frame in mappings]
+        if not any(m.window and m.window["id"] == paste_window for m in frames):
+            if any(m.reason == "windows-changed" for m in frames):
+                limits.paste_mapping_error = "frame_changed"
+            elif any(m.reason in {"ambiguous", "ambiguous-window-match"} for m in frames):
+                limits.paste_mapping_error = "ambiguous_frames"
+            else:
+                limits.paste_mapping_error = "focus_unmapped"
     for item in found:
         _finalize(item.info, item.mapping)
     return found
@@ -650,7 +666,9 @@ class _Resolved:
     error: str = ""
 
 
-def _resolve_refs(refs: list[str], *, read_text: bool = True) -> list[_Resolved]:
+def _resolve_refs(
+    refs: list[str], *, read_text: bool = True, paste_window: str | None = None
+) -> list[_Resolved]:
     """Re-read every ref's element with its live rect and window mapping.
 
     A ref is stale when it is malformed, of another generation, unknown or
@@ -671,7 +689,9 @@ def _resolve_refs(refs: list[str], *, read_text: bool = True) -> list[_Resolved]
         record = next((item for item in apps if item[0] is entry.application), None)
         if record is None:
             try:
-                pids, mappings, toplevels = _resolve_app(entry.application, kwin_before, kwin_error)
+                pids, mappings, toplevels = _resolve_app(
+                    entry.application, kwin_before, kwin_error, paste_window=paste_window
+                )
             except Exception:
                 pids, mappings, toplevels = frozenset(), [], []
             mappings_by_app.setdefault(pids, []).extend(mappings)
@@ -1251,8 +1271,10 @@ def _apply_stability(
         owners = pids.union(*(_window_pids(pid, kwin_after) for pid in pids))
         before = {_window_key(window) for window in kwin_before if window["pid"] in owners}
         after = {_window_key(window) for window in kwin_after if window["pid"] in owners}
-        if before != after:
-            for mapping in mappings:
+        for mapping in mappings:
+            if before != after or (
+                mapping.verify_active is not None and not mapping.verify_active(kwin_after)
+            ):
                 mapping.window, mapping.offset, mapping.reason = None, None, "windows-changed"
 
 
@@ -1330,10 +1352,73 @@ class _AccessibleApp(Protocol):
     def get_child_at_index(self, index: int) -> _AccessibleTopLevel | None: ...
 
 
+def _active_paste_mapping(
+    app: _AccessibleApp,
+    pids: frozenset[int],
+    children: list[_AccessibleTopLevel | None],
+    kwin: list[KWinWindow],
+    target: str,
+) -> tuple[int, _WindowMapping] | None:
+    """Disambiguate only a paste into the independently active frame on both buses.
+
+    Two browser frames can have identical captions and geometry across desktops.
+    Never pick by order, workspace alone or a focused descendant alone. Recheck
+    both active identities with the second snapshot before exposing a binding.
+    """
+
+    def active_index(frames: list[_AccessibleTopLevel | None]) -> int | None:
+        active = []
+        for index, frame in enumerate(frames):
+            if frame is None:
+                return None
+            states = _state_nicks(frame)
+            if "active" in states:
+                if "defunct" in states or "showing" not in states:
+                    return None
+                active.append(index)
+        return active[0] if len(active) == 1 else None
+
+    active = [w for w in kwin if w["active"]]
+    if len(active) != 1 or active[0]["id"] != target:
+        return None
+    index = active_index(children)
+    if index is None:
+        return None
+    frame = children[index]
+    assert frame is not None
+    rect = _window_rect(frame)
+    name = frame.get_name()
+    if rect is None or not name or not name.strip() or not active[0]["caption"].strip():
+        return None
+    window, _, anchor = _match_toplevel(pids, name, rect, active)
+    if window is None or anchor is None:
+        return None
+
+    def verify(after: list[KWinWindow]) -> bool:
+        try:
+            if [w["id"] for w in after if w["active"]] != [target]:
+                return False
+            current = _toplevels(app)
+            selected = active_index(current)
+            return (
+                selected is not None
+                and current[selected] == frame
+                and frame.get_name() == name
+                and _window_rect(frame) == rect
+            )
+        except Exception:
+            # A disappearing frame invalidates this binding, not the worker generation.
+            return False
+
+    return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
+
+
 def _resolve_app(
     app: _AccessibleApp,
     kwin: list[KWinWindow],
     kwin_error: str,
+    *,
+    paste_window: str | None = None,
 ) -> tuple[frozenset[int], list[_WindowMapping], list[_AccessibleTopLevel | None]]:
     """Match every AT-SPI top-level of one application to a KWin window.
 
@@ -1345,7 +1430,8 @@ def _resolve_app(
     the wrong window. A top-level that no KWin window matches is unmapped
     alone: it cannot take a window from a sibling, and Chromium keeps
     hidden omnibox popups as AT-SPI top-levels that report themselves
-    showing.
+    showing. Only a private paste focus check may disambiguate a frame
+    using corroborated activation on both buses (see _active_paste_mapping).
     """
     try:
         pid: int | None = int(app.get_process_id())
@@ -1393,7 +1479,14 @@ def _resolve_app(
         for mapping in mappings:
             if mapping.window is not None:
                 mapping.window, mapping.reason = None, "ambiguous-window-match"
-        return pids, mappings, children
+        # A missing caption match or duplicate claim alone is not a tie to break.
+        if paste_window is None or not any(m.reason == "ambiguous" for m in mappings):
+            return pids, mappings, children
+        binding = _active_paste_mapping(app, pids, children, kwin, paste_window)
+        if binding is None:
+            return pids, mappings, children
+        index, active_mapping = binding
+        mappings[index] = active_mapping
 
     for mapping in mappings:
         if mapping.window is not None and mapping.rect is not None and mapping.anchor:
@@ -1881,9 +1974,13 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "result": resolve_refs([str(ref) for ref in request.get("refs", [])])}
 
     if op == "paste_focus":
-        from kwin_mcp.editable_text import paste_focus
+        from kwin_mcp.editable_text import FocusDiagnostics, paste_focus
 
-        return {"ok": True, "result": paste_focus(request)}
+        diagnostics = FocusDiagnostics()
+        ref = paste_focus(request, diagnostics)
+        if ref is None:
+            return {"ok": True, "result": None, "reason": diagnostics.reason}
+        return {"ok": True, "result": ref}
 
     if op == "edit_text":
         from kwin_mcp.editable_text import edit
