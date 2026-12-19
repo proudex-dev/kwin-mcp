@@ -33,19 +33,39 @@ are rejected before dispatch, including after a restart.
 
 ## Identical browser windows
 
-For private paste only, a same-process frame ambiguity can be resolved when
-KWin reports the exact target as active and AT-SPI reports a single active,
-showing, non-defunct top-level matching its caption and geometry. Both are
-checked again after mapping. Ordinary element queries and the initial
-inspection for an explicit element still use conservative window matching.
+For private paste into identical frames, first switch to the exact window
+through `window_focus` on the same server. The AT-SPI worker subscribes and
+samples matching frames before activation. The eventual frame must have
+lacked both activation and focused descendants in that sample. Preparation
+has a one-second scan budget. Missing evidence leaves window activation
+available and prevents the identical-frame paste.
 
-There is no shared surface identifier. After switching between identical
-siblings, Chrome can still report the old frame as active. In that case
-KWin routes keys to its focused window, but AT-SPI may supply focus evidence
-from the sibling. A field change inside the target could go undetected and
-the paste could reach an unintended field there. During acceptance, switch
-between identical windows across workspaces and verify that AT-SPI activation
-follows KWin. Read the intended field back before submitting anything.
+KWin must change the active window to the target in the activation script
+and confirm it on readback. The worker accepts `window:activate` or positive
+`object:state-changed:active` on the frame strictly after the compositor
+reply timestamp and within two seconds. Both clocks are host monotonic.
+The evidence expires 30 seconds after that reply, including during a paste.
+A no-op activation, worker restart, conflicting transition, or event buffer
+overflow cannot establish a binding. A focused event alone never suffices.
+
+Exactly one focused descendant across the matching subtrees must belong to
+the event source. The worker checks the parent chain, frame state, caption,
+geometry, process membership and two KWin snapshots. It pins the activation
+generation, event revision, candidate frames and focused object to the ref.
+Each recheck repeats the state scan with a 1.5-second budget inside the
+two-second IPC limit, including before Ctrl and before V. Incomplete scans
+refuse. An IPC timeout discards the worker and invalidates its refs.
+
+A distinct target affected only by ambiguous siblings keeps the existing
+single-active-frame check. Ordinary queries, actions and explicit-element
+inspection retain conservative window matching.
+
+KWin and AT-SPI have no shared surface identifier. Receipt time cannot prove
+event generation time. Delayed or missing signals can cause refusals, and
+correlated stale state and events remain a risk. Before live use, check both
+switch directions with distinct and identical frames, including rapid switches
+and heavy pages. Stop on any mismatched binding. Verify the intended field
+before submission.
 
 The initial binding scans for exactly one focused accessible, even if a
 match appears early. It allows up to 20,000 nodes and 8 seconds, reserving
@@ -57,6 +77,12 @@ On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
 both its receipt and audit. Codes contain no window titles or pasted data.
 
+- `activation_missing` means no confirmed transition or qualifying notification.
+  `activation_expired` means an event or the binding exceeded its time window.
+  `activation_conflict` covers competing events, lost history and inconsistent
+  active state. `activation_mismatch` means the event source, eligible frames
+  or focus owner did not agree. Older gateway allowlists may report
+  `backend_reason_unavailable` for these codes.
 - `ambiguous_frames` or `focus_unmapped` means the target could not be bound.
 - `focus_not_reported` means a mapped frame had no reported focus. Check
   `multiple_focused` and `focus_unreadable` separately.
