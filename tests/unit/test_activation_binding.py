@@ -90,7 +90,6 @@ def test_event_and_unique_focused_descendant_only_authorize_paste(twins, kind):
         ("peer", "activation_mismatch"),
         ("both", "multiple_focused"),
         ("none", "focus_not_reported"),
-        ("prior", "activation_mismatch"),
         ("aba", "activation_conflict"),
         ("loss", "activation_conflict"),
         ("negative", "activation_missing"),
@@ -100,8 +99,6 @@ def test_event_and_unique_focused_descendant_only_authorize_paste(twins, kind):
     ],
 )
 def test_refuse_incomplete_or_contradictory_evidence(twins, case, reason):
-    if case == "prior":
-        twins.field.states.append("focused")
     if case == "early":
         twins.activate(stamp=11.2)
     elif case in ("missing", "late"):
@@ -313,10 +310,8 @@ def test_evidence_invalidated_during_scan_is_never_returned(twins, monkeypatch, 
     assert worker("paste_focus")["result"] is None
 
 
-@pytest.mark.parametrize("change", ["pid", "peer", "preexisting_active", "overflow"])
+@pytest.mark.parametrize("change", ["pid", "peer", "overflow"])
 def test_inconsistent_identity_or_incomplete_history_refused(twins, change):
-    if change == "preexisting_active":
-        twins.frame.states.append("active")
     twins.activate()
     if change == "pid":
         twins.app.pid = 43
@@ -499,7 +494,8 @@ def test_prepare_budget_includes_bus_probe(monkeypatch):
 @pytest.mark.parametrize(
     "loss", ["missing", "early", "late", "unrelated", "deactivate", "active_zero"]
 )
-def test_switch_from_identical_peer_requires_ordered_departure(twins, loss):
+def test_native_event_fallback_requires_ordered_departure(twins, loss, monkeypatch):
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: "Qt", raising=False)
     twins.windows[0]["active"] = True
     assert worker("prepare_activation")["result"]
     twins.windows[0]["active"] = False
@@ -521,13 +517,61 @@ def test_switch_from_identical_peer_requires_ordered_departure(twins, loss):
     assert bool(reply["result"]) == (loss in {"deactivate", "active_zero"})
 
 
-def test_delayed_peer_activation_and_peer_focus_cannot_authorize_peer(twins):
+@pytest.mark.parametrize("toolkit", ["Chrome", "Chromium", None])
+@pytest.mark.parametrize("kind", ["window", "object:state-changed:active"])
+@pytest.mark.parametrize("lagging", [True, False])
+def test_event_only_peer_switch_refused(twins, monkeypatch, toolkit, kind, lagging):
+    # P2/P3: Chrome processes an old target-to-peer switch after KWin has
+    # switched back. P4: even a synchronized switch looks identical.
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: toolkit, raising=False)
     twins.windows[0]["active"] = True
-    twins.activate(twins.peer)
+    old, new = (twins.frame, twins.peer) if lagging else (twins.peer, twins.frame)
+    old.children[0].states.append("focused")
+    prepared = worker("prepare_activation")["result"]
     twins.windows[0]["active"] = False
+    twins.windows[1]["active"] = True
+    twins.now = 11.1
+    twins.emit(old, "window:deactivate" if kind == "window" else kind, 0)
+    twins.emit(new, "window:activate" if kind == "window" else kind)
+    old.children[0].states.remove("focused")
+    new.children[0].states.append("focused")
+    if prepared:
+        worker("confirm_activation", activated_at=11.0)
+    reply = worker("paste_focus")
+    assert reply["result"] is None
+    assert reply["reason"] == "activation_switch_required"
+    assert prepared is False
+
+
+@pytest.mark.parametrize("signal", ["peer", "focused", "active", "preexisting_active"])
+def test_either_peer_or_excluded_frame_blocks_prepare(twins, signal):
+    if signal == "peer":
+        twins.windows[0]["active"] = True
+    elif signal == "preexisting_active":
+        twins.frame.states.append("active")
+    elif signal == "active":
+        twins.peer.states.append("active")
+    else:
+        twins.field.states.append("focused")
+    assert worker("prepare_activation")["result"] is False
+    assert not ax._ACTIVATION.target
+    twins.windows[0]["active"] = False
+    twins.windows[1]["active"] = True
+    twins.peer.states.clear()
+    if signal == "preexisting_active":
+        twins.frame.states.remove("active")
+    if signal == "peer":
+        twins.emit(twins.peer)
+        twins.peer_field.states.append("focused")
+    else:
+        twins.field.states[:] = ["focused"]
+    assert worker("prepare_activation")["result"] is False
+    assert worker("paste_focus")["reason"] == "activation_switch_required"
+    twins.windows[1]["active"] = False
     twins.field.states.clear()
-    twins.peer_field.states.append("focused")
-    assert worker("paste_focus")["result"] is None
+    twins.peer_field.states.clear()
+    twins.activate()
+    assert worker("paste_focus")["result"]
 
 
 def test_refocusing_same_active_target_preserves_but_does_not_renew_epoch(twins):
@@ -570,15 +614,16 @@ def test_gateway_activation_feeds_paste_only_with_consistent_prestate(twins, mon
     monkeypatch.setattr(
         engine, "_run_atspi", lambda op, **kw: ax._handle_request(dict(op=op, **kw))
     )
-    twins.windows[0]["active"] = not race
+    other = kwin_window(99, "other", "Other", list(RECT))
+    other["active"] = not race
+    twins.windows.append(other)
 
     def query(req):
         if req["op"] == "activate_cas":
-            twins.windows[0]["active"] = False
+            other["active"] = False
             twins.windows[1]["active"] = True
             twins.now = 11.1
             if not race:
-                twins.emit(twins.peer, "window:deactivate")
                 twins.emit(twins.frame)
             twins.field.states.append("focused")
             return {
@@ -594,7 +639,7 @@ def test_gateway_activation_feeds_paste_only_with_consistent_prestate(twins, mon
 
     monkeypatch.setattr(engine, "_run_kwin_query", query)
     reply = engine._window_focus_cas(
-        dict(window_id="target", expected=["desk", "peer"], deadline=18)
+        dict(window_id="target", expected=["desk", "other"], deadline=18)
     )
     assert reply == {"dispatch": "confirmed", "focus": ["next", "target"]}
     if race:

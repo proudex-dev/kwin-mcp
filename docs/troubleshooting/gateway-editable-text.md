@@ -45,17 +45,19 @@ and expected pair before assigning the target. Only a matching readback
 returns a confirmed focus pair. A mismatch or refusal makes no assignment.
 A missing reply leaves the outcome unknown. Never replay the mutation.
 
-For a browser with identical frames, switch from another window. The worker
-samples matching frames before the switch. The eventual frame must have
-lacked both activation and focused descendants in that sample. A unique
+For identical Chrome, Chromium or unknown-toolkit frames, you must switch
+from another window outside the identical group. Wait until every matching
+frame is inactive and has no focused descendant before switching to the
+target. A direct switch between twins cannot establish identity, even if
+the departure and arrival notifications appear in order. A unique
 candidate skips the subtree scan. Preparation budgets one second including
 discovery. A late preparation reply is discarded without resetting the worker.
 
 KWin must change the active window to the target and confirm it on readback.
 The worker requires a frame activation or positive active-state event strictly
-after the script reply and within two seconds. When switching from an
-identical peer, another matching frame must first report deactivation or
-loss of active state after the reply. A focused event alone never suffices.
+after the script reply and within two seconds. For the Qt/GTK event
+fallback from an identical peer, another matching frame must first report
+deactivation or loss of active state after the reply. A focused event alone never suffices.
 Re-focusing an active target preserves existing evidence without renewing
 its three-minute lifetime. Worker replacement, contradictory transitions,
 changed candidates or an incomplete event history prevent reuse.
@@ -87,6 +89,10 @@ On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
 both its receipt and audit. Codes contain no window titles or pasted data.
 
+- `activation_switch_required` means a matching peer was active in KWin or
+  a matching frame still reported active state or focus during preparation.
+  Switch to a distinct window, let focus settle, then focus the target via
+  the gateway and verify the intended field before retrying.
 - `activation_missing` means no confirmed transition or qualifying notification.
   `activation_expired` means an event or the binding exceeded its time window.
   `activation_conflict` covers competing events, lost history and inconsistent

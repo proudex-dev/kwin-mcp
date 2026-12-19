@@ -38,6 +38,7 @@ class ActivationTracker:
         self.epoch = 0
         self.owner: tuple[int, Any] | None = None
         self.target = ""
+        self.switch_required_for = ""
         self.started = 0.0
         self.confirmed: float | None = None
         self.events: list[tuple[float, str, Any, bool]] = []
@@ -50,6 +51,7 @@ class ActivationTracker:
         self.epoch += 1
         self.owner = None
         self.target = ""
+        self.switch_required_for = ""
         self.confirmed = None
         self.events.clear()
         self.candidates.clear()
@@ -106,6 +108,8 @@ class ActivationTracker:
             self.reset()
 
     def evidence(self, target: str, pid: int, app: Any, candidates: list[Any]) -> Evidence:
+        if target == self.switch_required_for:
+            raise ActivationRefusedError("activation_switch_required")
         stamp = self.confirmed
         if target != self.target or stamp is None:
             raise ActivationRefusedError("activation_missing")

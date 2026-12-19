@@ -20,6 +20,7 @@ FOCUS_REASONS = frozenset(
         "walk_truncated",
         "frame_changed",
         "ambiguous_frames",
+        "activation_switch_required",
         "activation_missing",
         "activation_expired",
         "activation_conflict",

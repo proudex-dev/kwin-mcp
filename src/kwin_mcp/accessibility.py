@@ -1502,6 +1502,11 @@ def _drain_activation_events() -> None:
         raise ActivationRefusedError("activation_conflict")
 
 
+def _uses_active_state(app: _AccessibleApp) -> bool:
+    toolkit = getattr(app, "get_toolkit_name", lambda: "")() or ""
+    return toolkit.casefold() in {"qt", "gtk", "gtk+"}
+
+
 def _prepare_activation(
     target: str, deadline: float | None = None, expected: list[str | None] | None = None
 ) -> bool:
@@ -1516,7 +1521,11 @@ def _prepare_activation(
             return False
         windows, error = _kwin_windows(remaining)
         window = next(w for w in windows if w["id"] == target)
-        if not error and window["active"] and target == _ACTIVATION.target:
+        if (
+            not error
+            and window["active"]
+            and target in (_ACTIVATION.target, _ACTIVATION.switch_required_for)
+        ):
             # A no-op cannot mint a fresh timestamp, or erase an existing one.
             return False
         _ACTIVATION.reset()
@@ -1549,11 +1558,20 @@ def _prepare_activation(
         if len(matching) < 2 or not _ACTIVATION.subscribe(Atspi):
             return False
         from_peer = any(w["active"] and _candidates(matching, pids, w, limits) for w in windows)
+        # A delayed switch between twins can look exactly like the reverse
+        # transition. Keep only a diagnostic for this target, never an epoch.
+        event_only = not _uses_active_state(app)
+        if event_only and from_peer:
+            _ACTIVATION.switch_required_for = target
+            return False
         candidates = [
             frame
             for frame in matching
             if "active" not in _fresh_states(frame) and not _focused_descendants(frame, limits)
         ]
+        if event_only and len(candidates) != len(matching):
+            _ACTIVATION.switch_required_for = target
+            return False
         if candidates:
             _drain_activation_events()
             if time.monotonic() >= limits.deadline:
@@ -1580,8 +1598,7 @@ def _identical_paste_mapping(
     def current_evidence() -> Evidence:
         # Only native toolkits known to publish active frame state can use
         # this signal. A stale active bit must never bypass the browser barrier.
-        toolkit = getattr(app, "get_toolkit_name", lambda: "")() or ""
-        if toolkit.casefold() in {"qt", "gtk", "gtk+"}:
+        if _uses_active_state(app):
             active = [top for top in children if "active" in _fresh_states(top)]
             if len(active) == 1:
                 return Evidence(0, 0, active[0], tuple(candidates))
