@@ -71,7 +71,7 @@ def _probe(env: Mapping[str, str]) -> tuple[str, str]:
     return address, bus_id
 
 
-def checked_address(env: Mapping[str, str]) -> tuple[str, str]:
+def checked_address(env: Mapping[str, str], timeout: float = _PROBE_TIMEOUT_S) -> tuple[str, str]:
     """Return ``(address, bus_id)`` of the reachable accessibility bus.
 
     The bus id changes when the bus restarts behind the same socket path, so
@@ -87,7 +87,7 @@ def checked_address(env: Mapping[str, str]) -> tuple[str, str]:
             input=json.dumps(selected),
             text=True,
             capture_output=True,
-            timeout=_PROBE_TIMEOUT_S,
+            timeout=timeout,
             start_new_session=True,
         )
     except subprocess.TimeoutExpired as exc:

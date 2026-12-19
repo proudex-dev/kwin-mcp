@@ -366,3 +366,118 @@ def test_reordered_or_unconfirmed_history_is_not_a_match(twins, case):
     if case != "no_transition":
         worker("confirm_activation", activated_at=11.0)
     assert worker("paste_focus")["result"] is None
+
+
+def test_unique_target_never_scans_even_with_many_children(twins, monkeypatch):
+    twins.peer.name = "other"
+    twins.frame.children.extend(Node("") for _ in range(1500))
+    scans = []
+    monkeypatch.setattr(ax, "_focused_descendants", lambda *args: scans.append(True))
+    assert not worker("prepare_activation")["result"]
+    assert not scans
+
+
+def test_large_tree_uses_one_collection_query_per_frame_per_check(twins, monkeypatch):
+    calls = []
+
+    def match(frame, rule, order, count, traverse):
+        calls.append(frame)
+        assert rule[0] == ["focused"] and rule[1] == "all"
+        assert order == "canonical" and count == 2 and traverse
+        twins.now += 0.005
+        return [child for child in frame.children if "focused" in child.states]
+
+    for key, value in dict(
+        StateSet=SimpleNamespace(new=list),
+        MatchRule=SimpleNamespace(new=lambda *args: args),
+        StateType=SimpleNamespace(FOCUSED="focused"),
+        CollectionMatchType=SimpleNamespace(ALL="all", INVALID="invalid"),
+        CollectionSortOrder=SimpleNamespace(CANONICAL="canonical"),
+        Collection=SimpleNamespace(get_matches=match),
+    ).items():
+        monkeypatch.setattr(ax.Atspi, key, value, raising=False)
+    original = Node.get_state_set
+
+    def slow(node):
+        twins.now += 0.0003
+        return original(node)
+
+    monkeypatch.setattr(Node, "get_state_set", slow)
+    for frame in (twins.frame, twins.peer):
+        monkeypatch.setattr(frame, "get_collection_iface", lambda f=frame: f, raising=False)
+        frame.children.extend(Node("") for _ in range(2600))
+    start = twins.now
+    assert worker("prepare_activation")["result"]
+    assert twins.now - start < 0.1
+    assert calls == [twins.peer, twins.frame]
+    twins.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref
+    for _ in range(2):
+        start = twins.now
+        assert worker("paste_focus", ref=ref)["result"] == ref
+        assert twins.now - start < 0.1
+    assert calls == [twins.peer, twins.frame] * 5
+    twins.peer_field.states.append("focused")
+    assert worker("paste_focus", ref=ref)["result"] is None
+
+
+def test_slow_fallback_stops_at_prepare_deadline(twins, monkeypatch):
+    twins.peer.children.extend(Node("") for _ in range(2600))
+    original = Node.get_child_at_index
+
+    def slow(node, index):
+        twins.now += 0.001
+        return original(node, index)
+
+    monkeypatch.setattr(Node, "get_child_at_index", slow)
+    assert not worker("prepare_activation", deadline=10.3)["result"]
+    assert twins.now < 10.31
+    assert not ax._ACTIVATION.target
+
+
+def test_late_prepare_reply_keeps_worker_and_cannot_answer_next_request(monkeypatch):
+    import io
+    import os
+
+    engine = AutomationEngine()
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as stdout, os.fdopen(write, "wb", buffering=0) as replies:
+        worker_proc = SimpleNamespace(stdout=stdout, stdin=io.BytesIO())
+        monkeypatch.setattr(engine, "_ensure_atspi_worker", lambda *_: worker_proc)
+        teardowns = []
+        monkeypatch.setattr(engine, "_teardown_atspi_worker", lambda: teardowns.append(True))
+        assert not engine._prepare_activation("target", ax.time.monotonic() + 0.02)
+        replies.write(b'{"ok":true,"result":true}\n{"ok":true,"result":"resolved"}\n')
+        assert engine._run_atspi("resolve", retry=False, timeout_s=0.2)["result"] == "resolved"
+        assert not teardowns
+
+
+@pytest.mark.parametrize("size", [100, 3000])
+def test_drain_finite_burst_but_never_pass_a_pending_barrier(monkeypatch, size):
+    queue = list(range(size))
+    context = SimpleNamespace(pending=lambda: bool(queue), iteration=lambda _: queue.pop())
+    monkeypatch.setattr(
+        ax, "GLib", SimpleNamespace(MainContext=SimpleNamespace(default=lambda: context))
+    )
+    if size == 100:
+        ax._drain_activation_events()
+        assert not queue
+    else:
+        with pytest.raises(ax.ActivationRefusedError, match="activation_conflict"):
+            ax._drain_activation_events()
+        assert queue
+
+
+def test_prepare_budget_includes_bus_probe(monkeypatch):
+    import subprocess
+
+    engine = AutomationEngine()
+    monkeypatch.setattr(engine, "_session_env", dict)
+
+    def blocked(cmd, **kwargs):
+        assert 0 < kwargs["timeout"] <= 0.3
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", blocked)
+    assert not engine._prepare_activation("target", ax.time.monotonic() + 0.3)
