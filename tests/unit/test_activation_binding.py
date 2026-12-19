@@ -377,6 +377,28 @@ def test_unique_target_never_scans_even_with_many_children(twins, monkeypatch):
     assert not scans
 
 
+def install_collection(twins, monkeypatch, match):
+    for key, value in dict(
+        StateSet=SimpleNamespace(new=list),
+        MatchRule=SimpleNamespace(new=lambda *args: args),
+        StateType=SimpleNamespace(FOCUSED="focused"),
+        CollectionMatchType=SimpleNamespace(ALL="all", INVALID="invalid"),
+        CollectionSortOrder=SimpleNamespace(CANONICAL="canonical"),
+        Collection=SimpleNamespace(get_matches=match),
+    ).items():
+        monkeypatch.setattr(ax.Atspi, key, value, raising=False)
+    for frame in (twins.frame, twins.peer):
+        monkeypatch.setattr(frame, "get_collection_iface", lambda f=frame: f, raising=False)
+
+
+def test_collection_two_matches_in_one_frame_refused(twins, monkeypatch):
+    twins.activate()
+    install_collection(
+        twins, monkeypatch, lambda frame, *_: [twins.field] * 2 if frame is twins.frame else []
+    )
+    assert worker("paste_focus") == {"ok": True, "result": None, "reason": "multiple_focused"}
+
+
 def test_large_tree_uses_one_collection_query_per_frame_per_check(twins, monkeypatch):
     calls = []
 
@@ -387,15 +409,7 @@ def test_large_tree_uses_one_collection_query_per_frame_per_check(twins, monkeyp
         twins.now += 0.005
         return [child for child in frame.children if "focused" in child.states]
 
-    for key, value in dict(
-        StateSet=SimpleNamespace(new=list),
-        MatchRule=SimpleNamespace(new=lambda *args: args),
-        StateType=SimpleNamespace(FOCUSED="focused"),
-        CollectionMatchType=SimpleNamespace(ALL="all", INVALID="invalid"),
-        CollectionSortOrder=SimpleNamespace(CANONICAL="canonical"),
-        Collection=SimpleNamespace(get_matches=match),
-    ).items():
-        monkeypatch.setattr(ax.Atspi, key, value, raising=False)
+    install_collection(twins, monkeypatch, match)
     original = Node.get_state_set
 
     def slow(node):
@@ -404,7 +418,6 @@ def test_large_tree_uses_one_collection_query_per_frame_per_check(twins, monkeyp
 
     monkeypatch.setattr(Node, "get_state_set", slow)
     for frame in (twins.frame, twins.peer):
-        monkeypatch.setattr(frame, "get_collection_iface", lambda f=frame: f, raising=False)
         frame.children.extend(Node("") for _ in range(2600))
     start = twins.now
     assert worker("prepare_activation")["result"]

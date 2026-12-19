@@ -78,7 +78,7 @@ def test_cas_script_refuses_without_assignment(monkeypatch, change):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["confirmed", "mismatch", "refused", "unconfirmed", "race", "lost"]
+    "outcome", ["confirmed", "unprepared", "mismatch", "refused", "unconfirmed", "race", "lost"]
 )
 def test_private_cas_brackets_only_verified_activation(monkeypatch, outcome):
     server = build_server()
@@ -97,7 +97,7 @@ def test_private_cas_brackets_only_verified_activation(monkeypatch, outcome):
             return {
                 "ok": True,
                 "result": dict(
-                    dispatch="confirmed" if outcome == "race" else outcome,
+                    dispatch="confirmed" if outcome in {"race", "unprepared"} else outcome,
                     focus=["next", "t"],
                     transitioned=True,
                     activated_at=1.0,
@@ -112,7 +112,7 @@ def test_private_cas_brackets_only_verified_activation(monkeypatch, outcome):
     def worker(op, **kwargs):
         steps.append(op)
         assert kwargs["window_id"] == "t"
-        return {"ok": True, "result": True}
+        return {"ok": True, "result": outcome != "unprepared"}
 
     monkeypatch.setattr("kwin_mcp.server._on_tool_thread", inline)
     monkeypatch.setattr(server.engine, "_require_control", lambda: None)
@@ -121,8 +121,11 @@ def test_private_cas_brackets_only_verified_activation(monkeypatch, outcome):
     reply = asyncio.run(server.call_tool("window_focus_cas", fields))
     assert isinstance(reply, CallToolResult)
     assert steps[:2] == ["prepare_activation", "activate_cas"]
-    if outcome == "confirmed":
-        assert steps[2:] == ["window_snapshot", "confirm_activation"]
+    if outcome in {"confirmed", "unprepared"}:
+        expected = ["window_snapshot"]
+        if outcome == "confirmed":
+            expected.append("confirm_activation")
+        assert steps[2:] == expected
         assert reply.structured_content == {"dispatch": "confirmed", "focus": ["next", "t"]}
     else:
         assert "confirm_activation" not in steps
