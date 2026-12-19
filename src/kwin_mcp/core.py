@@ -1518,16 +1518,16 @@ class AutomationEngine:
         try:
             self._require_control()
         except RuntimeError:
-            return {"dispatch": "rejected"}
+            return {"dispatch": "rejected", "reason": "control_unavailable"}
         seconds = min(15, fields["deadline"] - time.monotonic())
         if seconds <= 0:
-            return {"dispatch": "rejected"}
+            return {"dispatch": "rejected", "reason": "deadline_expired"}
         try:
             return self._atspi_result(
                 self._run_atspi("edit_text", retry=False, timeout_s=seconds, **fields)
             )
         except _AtspiRequestNotSentError:
-            return {"dispatch": "rejected"}
+            return {"dispatch": "rejected", "reason": "atspi_unavailable"}
         except Exception:
             return {"dispatch": "unknown"}
 

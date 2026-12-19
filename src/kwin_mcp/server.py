@@ -1982,7 +1982,7 @@ class KwinServer(MCPServer[dict[str, Any]]):
             raise ToolError(f"{exc}\n{hint}") from exc
 
     async def _element_text(self, arguments: dict[str, Any]) -> CallToolResult:
-        result: dict[str, Any] = {"dispatch": "rejected"}
+        result: dict[str, Any] = {"dispatch": "rejected", "reason": "invalid_edit_request"}
         try:
             text = arguments.get("text", "")
             allowed = {"ref", "window_id", "mode", "text", "focused", "deadline"}
@@ -1993,11 +1993,14 @@ class KwinServer(MCPServer[dict[str, Any]]):
                 and arguments.get("mode") in ("inspect", "replace", "insert")
                 and isinstance(arguments.get("focused", False), bool)
                 and type(arguments.get("deadline")) in (int, float)
-                and 0 < arguments["deadline"] - time.monotonic() <= 30
+                and arguments["deadline"] <= time.monotonic() + 30
                 and isinstance(text, str)
                 and len(text.encode()) <= EDIT_TEXT_MAX_BYTES
             ):
-                result = await _on_tool_thread(lambda: self.engine._element_text(arguments))
+                if arguments["deadline"] <= time.monotonic():
+                    result["reason"] = "deadline_expired"
+                else:
+                    result = await _on_tool_thread(lambda: self.engine._element_text(arguments))
         except UnicodeError:
             pass
         except _ToolThreadSupersededError:

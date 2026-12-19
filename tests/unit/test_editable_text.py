@@ -99,9 +99,9 @@ def test_native_text_availability(field, states, allowed):
 
 def test_window_focus_and_deadline_refuse_before_editing(field):
     entry, _ = field
-    assert edit(fields("replace", "fixture", window_id="other"))["dispatch"] == "rejected"
-    assert edit(fields("replace", "fixture", deadline=0))["dispatch"] == "rejected"
-    assert edit(fields("inspect", focused=True))["dispatch"] == "rejected"
+    assert edit(fields("replace", "fixture", window_id="other"))["reason"] == "element_unmapped"
+    assert edit(fields("replace", "fixture", deadline=0))["reason"] == "deadline_expired"
+    assert edit(fields("inspect", focused=True))["reason"] == "element_not_focused"
     assert entry.writes == []
 
 

@@ -98,14 +98,14 @@ def edit(request: dict[str, Any]) -> dict[str, Any]:
         or mode not in {"inspect", "insert", "replace"}
         or any((ord(char) < 32 and char != "\n") or 127 <= ord(char) < 160 for char in text)
     ):
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "invalid_edit_request"}
     resolved = _resolve_refs([request["ref"]], read_text=False)[0]
     if (
         resolved.entry is None
         or resolved.info is None
         or resolved.info.window_id != request["window_id"]
     ):
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "element_unmapped"}
     accessible = resolved.entry.accessible
     info = resolved.info
     states = set(info.states)
@@ -116,9 +116,9 @@ def edit(request: dict[str, Any]) -> dict[str, Any]:
         or "read-only" in states
         or not states.intersection({"enabled", "sensitive"})
     ):
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "element_not_editable"}
     if request.get("focused") and "focused" not in info.states:
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "element_not_focused"}
     secret = info.role.casefold() == "password text" or "protected" in info.states
     editable = accessible.get_editable_text_iface()
     reader = accessible.get_text_iface()
@@ -138,14 +138,14 @@ def edit(request: dict[str, Any]) -> dict[str, Any]:
     if mode == "inspect":
         return {"dispatch": "inspected", "native": editable is not None, "observed": before}
     if editable is None:
-        return {"dispatch": "unsupported"}
+        return {"dispatch": "unsupported", "reason": "native_unavailable"}
     if mode == "insert" and (reader is None or Atspi.Text.get_n_selections(reader) != 0):
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "selection_unavailable"}
     position = Atspi.Text.get_caret_offset(reader) if mode == "insert" else 0
     if position < 0 or (before is not None and position > len(before)):
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "caret_unavailable"}
     if time.monotonic() >= request["deadline"]:
-        return {"dispatch": "rejected"}
+        return {"dispatch": "rejected", "reason": "deadline_expired"}
     expected = (
         text
         if mode == "replace"
