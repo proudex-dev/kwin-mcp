@@ -41,6 +41,7 @@ from kwin_mcp.models import (
     Locator,
     MatchMode,
 )
+from kwin_mcp.paste_activation import ActivationRefusedError, ActivationTracker, Evidence
 from kwin_mcp.spoken_name import SpokenNameKey, normalize_spoken_name, spoken_name_matches
 
 if TYPE_CHECKING:
@@ -105,6 +106,8 @@ class _WindowMapping:
     offset: tuple[int, int] | None = None
     anchor: tuple[int, int] | None = None
     verify_active: Callable[[list[KWinWindow]], bool] | None = None
+    evidence: Evidence | None = None
+    focused: tuple[Any, int] | None = None
 
 
 # Shared mapping for elements that are not windows at all (the application
@@ -221,6 +224,7 @@ class _RefEntry:
     application: Atspi.Accessible
     toplevel: Atspi.Accessible | None
     scale: float = 1.0
+    evidence: Evidence | None = None
 
 
 class _StaleRefError(Exception):
@@ -430,8 +434,10 @@ def _walk(
         if scoped or limits.allows_depth(1):
             try:
                 pids, mappings, toplevels = _resolve_app(
-                    app, kwin_before, kwin_error, paste_window=paste_window
+                    app, kwin_before, kwin_error, paste_window=paste_window, limits=limits
                 )
+            except ActivationRefusedError:
+                raise
             except Exception:
                 # Unscoped, the application node is still listed without its windows.
                 limits.unreadable += 1
@@ -453,6 +459,20 @@ def _walk(
         if not limits.allows_depth(1):
             continue
         for toplevel, mapping in selected:
+            if mapping.focused is not None:
+                # The identical-frame path has already scanned every matching subtree.
+                node, depth = mapping.focused
+                try:
+                    info = _extract_info(node, depth, None)
+                except Exception:
+                    raise ActivationRefusedError("focus_unreadable") from None
+                if "focused" not in info.states:
+                    raise ActivationRefusedError("focus_changed")
+                entry = _RefEntry(
+                    node, info.role, app_name, depth, app, toplevel, evidence=mapping.evidence
+                )
+                found.append(_Found(info, mapping, entry))
+                continue
             scope = _Scope(app, app_name, toplevel, mapping, scales)
             _collect(toplevel, scope, limits, criteria, found)
 
@@ -692,6 +712,8 @@ def _resolve_refs(
                 pids, mappings, toplevels = _resolve_app(
                     entry.application, kwin_before, kwin_error, paste_window=paste_window
                 )
+            except ActivationRefusedError:
+                raise
             except Exception:
                 pids, mappings, toplevels = frozenset(), [], []
             mappings_by_app.setdefault(pids, []).extend(mappings)
@@ -728,7 +750,13 @@ def _resolve_refs(
             results.append(_Resolved(ref, entry, error=error))
             continue
         info.ref, info.app = ref, entry.app
-        pending.append((info, toplevel_mapping(entry)))
+        mapping = toplevel_mapping(entry)
+        if paste_window is not None and (
+            entry.evidence != mapping.evidence
+            or (mapping.focused is not None and mapping.focused[0] != entry.accessible)
+        ):
+            raise ActivationRefusedError("focus_changed")
+        pending.append((info, mapping))
         results.append(_Resolved(ref, entry, info))
 
     _apply_stability(mappings_by_app, kwin_before, kwin_error)
@@ -1219,12 +1247,14 @@ _PROC = Path("/proc")
 _FLATPAK_SCOPE = re.compile(r"app-flatpak-.+-\d+\.scope")
 
 
-def _kwin_windows() -> tuple[list[KWinWindow], str]:
+def _kwin_windows(timeout: float | None = None) -> tuple[list[KWinWindow], str]:
     """Snapshot every KWin window. Returns (windows, error)."""
     try:
         from kwin_mcp import geometry
 
-        return geometry.collect_windows(), ""
+        return (
+            geometry.collect_windows() if timeout is None else geometry.collect_windows(timeout)
+        ), ""
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
 
@@ -1352,12 +1382,304 @@ class _AccessibleApp(Protocol):
     def get_child_at_index(self, index: int) -> _AccessibleTopLevel | None: ...
 
 
+_ACTIVATION = ActivationTracker()
+
+
+def _fresh_states(node: Any) -> list[str]:
+    clear = getattr(node, "clear_cache", None)
+    if clear is not None:
+        clear()
+    states = _state_nicks(node)
+    if "defunct" in states:
+        raise ActivationRefusedError("focus_unreadable")
+    return states
+
+
+def _collection_focus(frame: Any) -> list[Any] | None:
+    """Request at most two matches. Unsupported Collection falls back to the walk."""
+    try:
+        collection = frame.get_collection_iface()
+        if collection is None:
+            return None
+        match = Atspi.CollectionMatchType
+        rule = Atspi.MatchRule.new(
+            Atspi.StateSet.new([Atspi.StateType.FOCUSED]),
+            match.ALL,
+            None,
+            match.INVALID,
+            None,
+            match.INVALID,
+            None,
+            match.INVALID,
+            False,
+        )
+        return Atspi.Collection.get_matches(
+            collection, rule, Atspi.CollectionSortOrder.CANONICAL, 2, True
+        )
+    except Exception:
+        return None
+
+
+def _focused_descendants(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int]]:
+    """Check focused state and ancestry even when the toolkit searches the tree."""
+    if not limits.admit():
+        raise ActivationRefusedError("walk_truncated")
+    if "focused" in _fresh_states(frame):
+        raise ActivationRefusedError("focus_unreadable")
+    matches = _collection_focus(frame)
+    if time.monotonic() >= limits.deadline:
+        raise ActivationRefusedError("walk_truncated")
+    if matches is not None:
+        if not matches:
+            return []
+        if len(matches) != 1:
+            raise ActivationRefusedError("multiple_focused")
+        node = matches[0]
+        if node == frame or "focused" not in _fresh_states(node):
+            raise ActivationRefusedError("focus_unreadable")
+        depth = 1
+        while node != frame:
+            if not limits.admit():
+                raise ActivationRefusedError("walk_truncated")
+            node = node.get_parent()
+            depth += 1
+            if node is None or depth > 256:
+                raise ActivationRefusedError("focus_unreadable")
+        return [(matches[0], depth)]
+
+    pending = [(frame, 1)]
+    found = []
+    while pending:
+        node, depth = pending.pop()
+        if depth > 1 and not limits.admit():
+            raise ActivationRefusedError("walk_truncated")
+        if depth > 1 and "focused" in _fresh_states(node):
+            found.append((node, depth))
+            if len(found) > 1:
+                raise ActivationRefusedError("multiple_focused")
+        count = node.get_child_count()
+        if count < 0:
+            raise ActivationRefusedError("focus_unreadable")
+        if count + len(pending) + limits.visited > limits.max_nodes:
+            raise ActivationRefusedError("walk_truncated")
+        for index in range(count):
+            if time.monotonic() >= limits.deadline:
+                raise ActivationRefusedError("walk_truncated")
+            child = node.get_child_at_index(index)
+            if child is None:
+                raise ActivationRefusedError("focus_unreadable")
+            pending.append((child, depth + 1))
+    return found
+
+
+def _candidates(
+    frames: list[Any], pids: frozenset[int], window: KWinWindow, limits: _WalkLimits | None = None
+) -> list[Any]:
+    matches = []
+    for frame in frames:
+        if limits is not None and not limits.admit():
+            raise ActivationRefusedError("walk_truncated")
+        if (
+            frame is not None
+            and (rect := _window_rect(frame)) is not None
+            and _match_toplevel(pids, frame.get_name() or "", rect, [window])[0] is not None
+        ):
+            matches.append(frame)
+    return matches
+
+
+def _drain_activation_events() -> None:
+    # Let finite bursts drain, but never authorize a frame across a busy barrier.
+    context = GLib.MainContext.default()
+    end = time.monotonic() + 0.05
+    for _ in range(2048):
+        if not context.pending():
+            return
+        if time.monotonic() >= end:
+            break
+        context.iteration(False)
+    if context.pending():
+        raise ActivationRefusedError("activation_conflict")
+
+
+def _uses_active_state(app: _AccessibleApp) -> bool:
+    toolkit = getattr(app, "get_toolkit_name", lambda: "")() or ""
+    return toolkit.casefold() in {"qt", "gtk", "gtk+"}
+
+
+def _prepare_activation(
+    target: str, deadline: float | None = None, expected: list[str | None] | None = None
+) -> bool:
+    """Budget discovery and the fallback walk together, inside the IPC deadline."""
+    try:
+        limits = _WalkLimits(time_budget_s=1.0)
+        limits.start()
+        if deadline is not None:
+            limits.deadline = min(limits.deadline, deadline)
+        remaining = limits.deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        windows, error = _kwin_windows(remaining)
+        window = next(w for w in windows if w["id"] == target)
+        if (
+            not error
+            and window["active"]
+            and target in (_ACTIVATION.target, _ACTIVATION.switch_required_for)
+        ):
+            # A no-op cannot mint a fresh timestamp, or erase an existing one.
+            return False
+        _ACTIVATION.reset()
+        if error or window["active"] or window["pid"] <= 0:
+            return False
+        if expected is not None:
+            active = [w["id"] for w in windows if w["active"]]
+            if active != ([] if expected[1] is None else [expected[1]]):
+                return False
+        if not any(w["pid"] == window["pid"] and w["id"] != target for w in windows):
+            return False
+        if not limits.admit():
+            return False
+        desktop = Atspi.get_desktop(0)
+        apps = []
+        for index in range(desktop.get_child_count()):
+            if not limits.admit():
+                return False
+            app = desktop.get_child_at_index(index)
+            if _owns_window(app, windows, frozenset({window["pid"]})):
+                apps.append(app)
+        if len(apps) != 1:
+            return False
+        app = apps[0]
+        pids = _window_pids(app.get_process_id(), windows)
+        frames = _toplevels(app, limits)
+        if None in frames:
+            return False
+        matching = _candidates(frames, pids, window, limits)
+        if len(matching) < 2 or not _ACTIVATION.subscribe(Atspi):
+            return False
+        from_peer = any(w["active"] and _candidates(matching, pids, w, limits) for w in windows)
+        # A delayed switch between twins can look exactly like the reverse
+        # transition. Keep only a diagnostic for this target, never an epoch.
+        event_only = not _uses_active_state(app)
+        if event_only and from_peer:
+            _ACTIVATION.switch_required_for = target
+            return False
+        candidates = [
+            frame
+            for frame in matching
+            if "active" not in _fresh_states(frame) and not _focused_descendants(frame, limits)
+        ]
+        if event_only and len(candidates) != len(matching):
+            _ACTIVATION.switch_required_for = target
+            return False
+        if candidates:
+            _drain_activation_events()
+            if time.monotonic() >= limits.deadline:
+                return False
+            _ACTIVATION.arm(
+                target, window["pid"], app, candidates, matching=matching, from_peer=from_peer
+            )
+            return True
+    except Exception:
+        _ACTIVATION.reset()
+    return False
+
+
+def _identical_paste_mapping(
+    app: _AccessibleApp,
+    pids: frozenset[int],
+    children: list[Any],
+    window: KWinWindow,
+    candidates: list[Any],
+    limits: _WalkLimits | None,
+) -> tuple[int, _WindowMapping]:
+    target = window["id"]
+
+    def current_evidence() -> Evidence:
+        # Only native toolkits known to publish active frame state can use
+        # this signal. A stale active bit must never bypass the browser barrier.
+        if _uses_active_state(app):
+            active = [top for top in children if "active" in _fresh_states(top)]
+            if len(active) == 1:
+                return Evidence(0, 0, active[0], tuple(candidates))
+            if active:
+                raise ActivationRefusedError("activation_conflict")
+        _drain_activation_events()
+        return _ACTIVATION.evidence(target, window["pid"], app, candidates)
+
+    evidence = current_evidence()
+    frame = evidence.frame
+    if frame not in candidates or len(candidates) < 2:
+        raise ActivationRefusedError("activation_mismatch")
+    name, rect = frame.get_name(), _window_rect(frame)
+    if rect is None or not name or not name.strip() or not window["caption"].strip():
+        raise ActivationRefusedError("activation_mismatch")
+    _, _, anchor = _match_toplevel(pids, name, rect, [window])
+
+    def check_frames(current: list[Any]) -> None:
+        if current != children or _candidates(current, pids, window) != candidates:
+            raise ActivationRefusedError("frame_changed")
+        for top in current:
+            states = _fresh_states(top)
+            if top != frame and "active" in states:
+                raise ActivationRefusedError("activation_conflict")
+            if top == frame and ("showing" not in states or top.get_parent() != app):
+                raise ActivationRefusedError("frame_changed")
+        if frame.get_name() != name or _window_rect(frame) != rect:
+            raise ActivationRefusedError("frame_changed")
+
+    check_frames(children)
+    if limits is None:
+        limits = _WalkLimits(time_budget_s=1.5)
+        limits.start()
+    focused = [
+        (top, node, depth)
+        for top in candidates
+        for node, depth in _focused_descendants(top, limits)
+    ]
+    if not focused:
+        raise ActivationRefusedError("focus_not_reported")
+    if len(focused) != 1:
+        raise ActivationRefusedError("multiple_focused")
+    owner, field_node, depth = focused[0]
+    if owner != frame:
+        raise ActivationRefusedError("activation_mismatch")
+
+    def verify(after: list[KWinWindow]) -> bool:
+        try:
+            if [w["id"] for w in after if w["active"]] != [target]:
+                return False
+            check_frames(_toplevels(app))
+            node = field_node
+            for _ in range(depth - 1):
+                node = node.get_parent()
+            return (
+                node == frame
+                and "focused" in _fresh_states(field_node)
+                and current_evidence() == evidence
+            )
+        except Exception:
+            return False
+
+    binding = _WindowMapping(
+        window,
+        "",
+        rect,
+        anchor=anchor,
+        verify_active=verify,
+        evidence=evidence,
+        focused=(field_node, depth),
+    )
+    return children.index(frame), binding
+
+
 def _active_paste_mapping(
     app: _AccessibleApp,
     pids: frozenset[int],
     children: list[_AccessibleTopLevel | None],
     kwin: list[KWinWindow],
     target: str,
+    limits: _WalkLimits | None,
 ) -> tuple[int, _WindowMapping] | None:
     """Disambiguate only a paste into the independently active frame on both buses.
 
@@ -1381,6 +1703,19 @@ def _active_paste_mapping(
     active = [w for w in kwin if w["active"]]
     if len(active) != 1 or active[0]["id"] != target:
         return None
+    candidates = _candidates(children, pids, active[0])
+    # Recheck uniqueness and focus ancestry on both identical-frame paths.
+    if len(candidates) > 1 or any(
+        (rect := _window_rect(f)) is not None
+        and _match_toplevel(pids, f.get_name() or "", rect, kwin)[1] == "ambiguous"
+        for f in candidates
+    ):
+        try:
+            return _identical_paste_mapping(app, pids, children, active[0], candidates, limits)
+        except ActivationRefusedError:
+            raise
+        except Exception:
+            raise ActivationRefusedError("focus_unreadable") from None
     index = active_index(children)
     if index is None:
         return None
@@ -1419,6 +1754,7 @@ def _resolve_app(
     kwin_error: str,
     *,
     paste_window: str | None = None,
+    limits: _WalkLimits | None = None,
 ) -> tuple[frozenset[int], list[_WindowMapping], list[_AccessibleTopLevel | None]]:
     """Match every AT-SPI top-level of one application to a KWin window.
 
@@ -1482,7 +1818,7 @@ def _resolve_app(
         # A missing caption match or duplicate claim alone is not a tie to break.
         if paste_window is None or not any(m.reason == "ambiguous" for m in mappings):
             return pids, mappings, children
-        binding = _active_paste_mapping(app, pids, children, kwin, paste_window)
+        binding = _active_paste_mapping(app, pids, children, kwin, paste_window, limits)
         if binding is None:
             return pids, mappings, children
         index, active_mapping = binding
@@ -1503,7 +1839,9 @@ _APPLICATION_PATH = "/org/a11y/atspi/accessible/root"
 _POPUP_TRACK_LIMIT = 64
 
 
-def _toplevels(app: _AccessibleApp) -> list[_AccessibleTopLevel | None]:
+def _toplevels(
+    app: _AccessibleApp, limits: _WalkLimits | None = None
+) -> list[_AccessibleTopLevel | None]:
     """The application's real top-levels: the nodes whose parent is ``app``.
 
     Qt lists every top-level QWindow as a child of its application, including
@@ -1516,7 +1854,11 @@ def _toplevels(app: _AccessibleApp) -> list[_AccessibleTopLevel | None]:
     adds the ones still showing. A child that vanished stays as None, for the
     caller's window-set check.
     """
-    listed = [app.get_child_at_index(j) for j in range(app.get_child_count())]
+    listed = []
+    for j in range(app.get_child_count()):
+        if limits is not None and not limits.admit():
+            raise ActivationRefusedError("walk_truncated")
+        listed.append(app.get_child_at_index(j))
     toplevels = [child for child in listed if child is None or not _is_alias(child, app, listed)]
     return toplevels + _POPUPS.extra(app, toplevels)
 
@@ -1972,6 +2314,18 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
 
     if op == "resolve":
         return {"ok": True, "result": resolve_refs([str(ref) for ref in request.get("refs", [])])}
+
+    if op == "prepare_activation":
+        return {
+            "ok": True,
+            "result": _prepare_activation(
+                request["window_id"], request.get("deadline"), request.get("expected")
+            ),
+        }
+
+    if op == "confirm_activation":
+        _ACTIVATION.confirm(request["window_id"], request["activated_at"])
+        return {"ok": True, "result": True}
 
     if op == "paste_focus":
         from kwin_mcp.editable_text import FocusDiagnostics, paste_focus

@@ -534,6 +534,7 @@ class AutomationEngine:
         self._atspi_proc: subprocess.Popen[bytes] | None = None
         self._atspi_bus: str = ""
         self._atspi_buffer: bytes = b""
+        self._late_prepare: subprocess.Popen[bytes] | None = None
         self._atspi_a11y: tuple[str, str] = ("", "")
         # Generation of the current AT-SPI worker; refs embed it (e<gen>.<n>).
         # Incremented on every spawn, so 0 means no worker was started yet.
@@ -613,7 +614,7 @@ class AutomationEngine:
 
         return checked_address(env)
 
-    def _ensure_atspi_worker(self) -> subprocess.Popen[bytes]:
+    def _ensure_atspi_worker(self, probe_timeout: float | None = None) -> subprocess.Popen[bytes]:
         """Return the AT-SPI worker for the current session bus, (re)spawning it if needed.
 
         ``gi.repository.Atspi`` binds its D-Bus connections once per process, so
@@ -629,7 +630,12 @@ class AutomationEngine:
         """
         env = self._session_env()
         bus = env.get("DBUS_SESSION_BUS_ADDRESS", "")
-        a11y = self._a11y_bus_address(env)
+        if probe_timeout is None:
+            a11y = self._a11y_bus_address(env)
+        else:
+            from kwin_mcp.atspi_bus import checked_address
+
+            a11y = checked_address(env, timeout=probe_timeout)
         env["AT_SPI_BUS_ADDRESS"] = a11y[0]
         proc = self._atspi_proc
         if proc is not None and (
@@ -679,13 +685,24 @@ class AutomationEngine:
         stdout = proc.stdout
         if stdin is None or stdout is None:
             raise _RequestNotSentError("AT-SPI2 worker has no pipes")
+        deadline = time.monotonic() + timeout_s
+        if self._late_prepare is proc:
+            # Never send a new request until its predecessor's entire line is gone.
+            self._atspi_read(proc, deadline, heartbeat)
+            self._late_prepare = None
         try:
             stdin.write(line)
             stdin.flush()
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise _RequestNotSentError("AT-SPI2 worker exited before the request was sent") from exc
 
-        deadline = time.monotonic() + timeout_s
+        return self._atspi_read(proc, deadline, heartbeat)
+
+    def _atspi_read(
+        self, proc: subprocess.Popen[bytes], deadline: float, heartbeat: Callable[[], None] | None
+    ) -> dict[str, Any]:
+        stdout = proc.stdout
+        assert stdout is not None
         fd = stdout.fileno()
         with selectors.DefaultSelector() as selector:
             selector.register(fd, selectors.EVENT_READ)
@@ -728,13 +745,24 @@ class AutomationEngine:
         line = json.dumps({"op": op, **kwargs}).encode() + b"\n"
         last_error = ""
         sent = False
-        with self._atspi_lock:
+        prepare = op == "prepare_activation"
+        with contextlib.ExitStack() as stack:
+            if not self._atspi_lock.acquire(blocking=not prepare):
+                return {"ok": True, "result": False}
+            stack.callback(self._atspi_lock.release)
             attempts = 2 if retry else 1
             for attempt in range(attempts):
                 if attempt > 0:
                     time.sleep(0.5)
                 try:
-                    proc = self._ensure_atspi_worker()
+                    if prepare:
+                        end = time.monotonic() + timeout_s * 0.95
+                        proc = self._ensure_atspi_worker(timeout_s * 0.5)
+                        timeout_s = end - time.monotonic()
+                        if timeout_s <= 0:
+                            return {"ok": True, "result": False}
+                    else:
+                        proc = self._ensure_atspi_worker()
                 except RuntimeError as exc:
                     if sent:
                         raise
@@ -744,6 +772,11 @@ class AutomationEngine:
                 except _RequestNotSentError as exc:
                     last_error = f"AT-SPI2 query failed: {exc}"
                 except TimeoutError:
+                    if prepare:
+                        # A blocking toolkit call may outlive the cooperative walk
+                        # budget. Preserve unrelated refs and discard the late line.
+                        self._late_prepare = proc
+                        return {"ok": True, "result": False}
                     sent = True
                     last_error = f"AT-SPI2 query timed out after {timeout_s:g}s (op={op})"
                     if not retry and op == "paste_focus":
@@ -757,6 +790,8 @@ class AutomationEngine:
                     last_error = f"AT-SPI2 query returned invalid JSON: {exc}"
                 else:
                     sent = True
+                    if prepare and "worker_error" in resp:
+                        return {"ok": True, "result": False}
                     if "worker_error" not in resp:
                         return resp
                     last_error = f"AT-SPI2 query failed: {resp['worker_error']}"
@@ -784,6 +819,7 @@ class AutomationEngine:
         """
         proc = self._atspi_proc
         self._atspi_proc = None
+        self._late_prepare = None
         self._atspi_bus = ""
         self._atspi_a11y = ("", "")
         self._atspi_buffer = b""
@@ -1653,6 +1689,69 @@ class AutomationEngine:
             current_desktop_id=result.get("current"),
         )
 
+    def _prepare_activation(
+        self, target: str, deadline: float, expected: list[str | None] | None = None
+    ) -> bool:
+        # A missing accessibility bus must not prevent ordinary window activation.
+        timeout = min(2.0, deadline - time.monotonic())
+        if timeout <= 0:
+            return False
+        with contextlib.suppress(RuntimeError):
+            return (
+                self._run_atspi(
+                    "prepare_activation",
+                    window_id=target,
+                    retry=False,
+                    timeout_s=timeout,
+                    deadline=time.monotonic() + timeout * 0.7,
+                    expected=expected,
+                ).get("result")
+                is True
+            )
+        return False
+
+    def _confirm_activation(self, target: str, result: dict[str, Any], deadline: float) -> None:
+        timeout = min(2.0, deadline - time.monotonic())
+        if timeout > 0 and result.get("transitioned") is True and "activated_at" in result:
+            with contextlib.suppress(RuntimeError):
+                self._run_atspi(
+                    "confirm_activation",
+                    window_id=target,
+                    activated_at=result["activated_at"],
+                    retry=False,
+                    timeout_s=timeout,
+                )
+
+    def _window_focus_cas(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """Bracket a single compositor CAS on the same engine that owns paste_key."""
+        try:
+            self._require_control()
+        except RuntimeError:
+            return {"dispatch": "refused"}
+        target, deadline = fields["window_id"], fields["deadline"]
+        prepared = self._prepare_activation(target, deadline, fields["expected"])
+        if time.monotonic() >= deadline:
+            return {"dispatch": "refused"}
+        reply = self._run_kwin_query({"op": "activate_cas", **fields})
+        if not reply.get("ok"):
+            return {"dispatch": "unknown"}
+        result = reply["result"]
+        status = result.get("dispatch")
+        if status in ("mismatch", "refused", "unconfirmed"):
+            return {"dispatch": status}
+        if status != "confirmed":
+            return {"dispatch": "unknown"}
+        readback = self._run_kwin_query({"op": "window_snapshot"})
+        if not readback.get("ok"):
+            return {"dispatch": "unknown"}
+        view = readback["result"]
+        focus = [view.get("current"), view.get("active")]
+        if not focus[0] or focus[1] != target or focus != result.get("focus"):
+            return {"dispatch": "unconfirmed"}
+        if prepared:
+            self._confirm_activation(target, result, deadline)
+        return {"dispatch": "confirmed", "focus": focus}
+
     def window_focus(
         self, window: WindowSelector, capture: Capture | None = None
     ) -> WindowFocusResult:
@@ -1660,11 +1759,14 @@ class AutomationEngine:
         _check_selector(window)
         self._require_control()
         target = select_one(self._windows(), window)
+        prepared = self._prepare_activation(target.id, time.monotonic() + 2)
         resp = self._run_kwin_query({"op": "activate", "window_id": target.id})
         if not resp["ok"]:
             msg = f"Failed to focus {target.id!r}: {resp['error']}"
             raise RuntimeError(msg)
         observed, observation_error = self._observe_window(target.id)
+        if prepared and observed and observed.active:
+            self._confirm_activation(target.id, resp.get("result") or {}, time.monotonic() + 2)
         frames, warnings = self._capture(capture)
         return WindowFocusResult(
             window_id=target.id,

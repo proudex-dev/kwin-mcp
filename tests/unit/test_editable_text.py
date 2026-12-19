@@ -379,7 +379,8 @@ def test_offer_refusal_identifies_failed_guard(monkeypatch, failure):
     }
 
 
-def test_paste_focus_failure_reaches_structured_result_and_log(monkeypatch, caplog):
+@pytest.mark.parametrize("reason", ["walk_truncated", "activation_switch_required"])
+def test_paste_focus_failure_reaches_structured_result_and_log(monkeypatch, caplog, reason):
     engine = AutomationEngine()
     server = build_server(engine=engine)
     inp = SimpleNamespace(check_not_held=lambda *a, **kw: None)
@@ -391,7 +392,7 @@ def test_paste_focus_failure_reaches_structured_result_and_log(monkeypatch, capl
 
     def focus(op, **kwargs):
         calls.append(kwargs)
-        return {"ok": True, "result": None, "reason": "walk_truncated"}
+        return {"ok": True, "result": None, "reason": reason}
 
     monkeypatch.setattr(engine, "_run_atspi", focus)
 
@@ -409,8 +410,8 @@ def test_paste_focus_failure_reaches_structured_result_and_log(monkeypatch, capl
         return await server.call_tool("paste_key", fields)
 
     result = asyncio.run(exercise())
-    assert result.structured_content == {"dispatch": "rejected", "reason": "walk_truncated"}
-    assert "walk_truncated" in caplog.text and "private_fixture" not in caplog.text
+    assert result.structured_content == {"dispatch": "rejected", "reason": reason}
+    assert reason in caplog.text and "private_fixture" not in caplog.text
     assert 8 < calls[0]["timeout_s"] <= 9
 
 
