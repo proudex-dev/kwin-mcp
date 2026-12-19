@@ -174,6 +174,32 @@ callDBus("{sink}", "{path}", "{sink}", "Report",
          JSON.stringify({found: found, transitioned: transitioned}));
 """
 
+_ACTIVATE_CAS = """
+function focus() {
+    var active = workspace.activeWindow;
+    return [String(workspace.currentDesktop.id), active ? String(active.internalId) : null];
+}
+function activate(target, expected, deadline) {
+    var windows = workspace.windowList();
+    for (var i = 0; i < windows.length; i++) {
+        var w = windows[i];
+        if (w.deleted || String(w.internalId) !== target) continue;
+        if (Date.now() >= deadline) return {dispatch: "refused"};
+        var before = focus();
+        if (before[0] !== expected[0] || before[1] !== expected[1])
+            return {dispatch: "mismatch"};
+        workspace.activeWindow = w;
+        var after = focus();
+        return {dispatch: after[1] === target ? "confirmed" : "unconfirmed",
+                transitioned: before[1] !== target && after[1] === target, focus: after};
+    }
+    return {dispatch: "refused"};
+}
+callDBus("{sink}", "{path}", "{sink}", "Report",
+         JSON.stringify(activate({window_id}, {expected}, {deadline})));
+"""
+
+
 # Direct geometry change by exact KWin internalId.
 #
 # KWin's QRect wrapper is safest when copied to a plain JS object, modified,
@@ -941,6 +967,26 @@ def _dispatch(request: Mapping[str, object]) -> object:
         return windows()
     if op == "window_snapshot":
         return window_snapshot()
+    if op == "activate_cas":
+        deadline = request["deadline"]
+        if not isinstance(deadline, (int, float)):
+            raise ValueError("Invalid activation deadline")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"dispatch": "refused"}
+        script = _render_script(
+            _ACTIVATE_CAS,
+            {
+                "window_id": window_id,
+                "expected": request["expected"],
+                "deadline": int((time.time() + remaining) * 1000),
+            },
+        )
+        received: list[float] = []
+        reply = json.loads(run_kwin_script(script, min(5.0, remaining), received_at=received))
+        if reply.get("transitioned") is True:
+            reply["activated_at"] = received[0]
+        return reply
     if op == "activate":
         return activate(window_id)
     if op == "set_geometry":

@@ -1653,6 +1653,63 @@ class AutomationEngine:
             current_desktop_id=result.get("current"),
         )
 
+    def _prepare_activation(self, target: str, deadline: float) -> bool:
+        # A missing accessibility bus must not prevent ordinary window activation.
+        timeout = min(2.0, deadline - time.monotonic())
+        if timeout <= 0:
+            return False
+        with contextlib.suppress(RuntimeError):
+            return (
+                self._run_atspi(
+                    "prepare_activation",
+                    window_id=target,
+                    retry=False,
+                    timeout_s=timeout,
+                    deadline=time.monotonic() + timeout * 0.7,
+                ).get("result")
+                is True
+            )
+        return False
+
+    def _confirm_activation(self, target: str, result: dict[str, Any], deadline: float) -> None:
+        timeout = min(2.0, deadline - time.monotonic())
+        if timeout > 0 and result.get("transitioned") is True and "activated_at" in result:
+            with contextlib.suppress(RuntimeError):
+                self._run_atspi(
+                    "confirm_activation",
+                    window_id=target,
+                    activated_at=result["activated_at"],
+                    retry=False,
+                    timeout_s=timeout,
+                )
+
+    def _window_focus_cas(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """Bracket a single compositor CAS on the same engine that owns paste_key."""
+        self._require_control()
+        target, deadline = fields["window_id"], fields["deadline"]
+        prepared = self._prepare_activation(target, deadline)
+        if time.monotonic() >= deadline:
+            return {"dispatch": "refused"}
+        reply = self._run_kwin_query({"op": "activate_cas", **fields})
+        if not reply.get("ok"):
+            return {"dispatch": "unknown"}
+        result = reply["result"]
+        status = result.get("dispatch")
+        if status in ("mismatch", "refused", "unconfirmed"):
+            return {"dispatch": status}
+        if status != "confirmed":
+            return {"dispatch": "unknown"}
+        readback = self._run_kwin_query({"op": "window_snapshot"})
+        if not readback.get("ok"):
+            return {"dispatch": "unknown"}
+        view = readback["result"]
+        focus = [view.get("current"), view.get("active")]
+        if not focus[0] or focus[1] != target or focus != result.get("focus"):
+            return {"dispatch": "unconfirmed"}
+        if prepared:
+            self._confirm_activation(target, result, deadline)
+        return {"dispatch": "confirmed", "focus": focus}
+
     def window_focus(
         self, window: WindowSelector, capture: Capture | None = None
     ) -> WindowFocusResult:
@@ -1660,37 +1717,14 @@ class AutomationEngine:
         _check_selector(window)
         self._require_control()
         target = select_one(self._windows(), window)
-        # Subscribe and sample focus before the compositor transition. A missing
-        # accessibility bus must not prevent ordinary window activation.
-        prepared = False
-        with contextlib.suppress(RuntimeError):
-            prepared = (
-                self._run_atspi(
-                    "prepare_activation", window_id=target.id, retry=False, timeout_s=2
-                ).get("result")
-                is True
-            )
+        prepared = self._prepare_activation(target.id, time.monotonic() + 2)
         resp = self._run_kwin_query({"op": "activate", "window_id": target.id})
         if not resp["ok"]:
             msg = f"Failed to focus {target.id!r}: {resp['error']}"
             raise RuntimeError(msg)
         observed, observation_error = self._observe_window(target.id)
-        result = resp.get("result") or {}
-        if (
-            prepared
-            and observed
-            and observed.active
-            and result.get("transitioned") is True
-            and "activated_at" in result
-        ):
-            with contextlib.suppress(RuntimeError):
-                self._run_atspi(
-                    "confirm_activation",
-                    window_id=target.id,
-                    activated_at=result["activated_at"],
-                    retry=False,
-                    timeout_s=2,
-                )
+        if prepared and observed and observed.active:
+            self._confirm_activation(target.id, resp.get("result") or {}, time.monotonic() + 2)
         frames, warnings = self._capture(capture)
         return WindowFocusResult(
             window_id=target.id,

@@ -1956,6 +1956,8 @@ class KwinServer(MCPServer[dict[str, Any]]):
         arguments: dict[str, Any],
         context: Context[dict[str, Any], Any] | None,
     ) -> CallToolResult | InputRequiredResult:
+        if name == "window_focus_cas":
+            return await self._window_focus_cas(arguments)
         if name == "element_text":
             return await self._element_text(arguments)
         if name == "paste_key":
@@ -1980,6 +1982,33 @@ class KwinServer(MCPServer[dict[str, Any]]):
             if hint is None:
                 raise
             raise ToolError(f"{exc}\n{hint}") from exc
+
+    async def _window_focus_cas(self, arguments: dict[str, Any]) -> CallToolResult:
+        expected = arguments.get("expected")
+        target = arguments.get("window_id")
+        deadline = arguments.get("deadline")
+        now = time.monotonic()
+        if not (
+            set(arguments) == {"window_id", "expected", "deadline"}
+            and isinstance(target, str)
+            and target
+            and isinstance(expected, list)
+            and len(expected) == 2
+            and isinstance(expected[0], str)
+            and expected[0]
+            and (expected[1] is None or (isinstance(expected[1], str) and expected[1]))
+            and isinstance(deadline, (int, float))
+            and not isinstance(deadline, bool)
+            and now < deadline <= now + 10
+        ):
+            return _input_receipt({"dispatch": "refused"})
+        try:
+            result = await _on_tool_thread(lambda: self.engine._window_focus_cas(arguments))
+        except _ToolThreadSupersededError:
+            return _input_receipt({"dispatch": "superseded"})
+        except _ToolThreadError:
+            return _input_receipt({"dispatch": "unknown"})
+        return _input_receipt(result)
 
     async def _element_text(self, arguments: dict[str, Any]) -> CallToolResult:
         result: dict[str, Any] = {"dispatch": "rejected", "reason": "invalid_edit_request"}
