@@ -1,5 +1,7 @@
 """Window-bound paste with multiple same-process browser frames."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from kwin_mcp import accessibility
@@ -27,6 +29,14 @@ def browser(monkeypatch, request):
     ]
     windows[1]["desktops"] = ["d4"]
     install(monkeypatch, [app], windows)
+    if request.param == "duplicate":
+        tracker = accessibility.ActivationTracker()
+        monkeypatch.setattr(accessibility, "_ACTIVATION", tracker)
+        now = accessibility.time.monotonic()
+        tracker.arm("target", 42, app, [frame, other, app.children[-1]])
+        tracker.started = now - 0.2
+        tracker.confirm("target", now - 0.1)
+        tracker.receive(SimpleNamespace(type="window:activate", source=frame))
     return windows, frame, other, field
 
 
@@ -136,7 +146,7 @@ def test_failed_second_frame_read_preserves_refs(browser, monkeypatch):
 def test_large_tree_keeps_a_finite_full_walk(browser, monkeypatch, seconds_per_node, expected):
     _, frame, _, field = browser
     frame.children = [Node("") for _ in range(18000)] + [field]
-    now = 0.0
+    now = accessibility.time.monotonic()
     original = Node.get_state_set
 
     def delayed(node):
@@ -163,6 +173,8 @@ def test_worker_reports_only_a_fixed_reason(browser, reason):
     _, frame, other, field = browser
     if reason == "ambiguous_frames":
         other.states.append("active")
+        if frame.name == other.name:
+            reason = "activation_conflict"
     elif reason == "focus_unmapped":
         frame.rect = None
         frame.parent.children = [frame]

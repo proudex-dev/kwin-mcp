@@ -1,0 +1,343 @@
+"""Synthetic cross-bus ordering and focus tests. No session is needed."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from kwin_mcp import accessibility as ax
+from kwin_mcp import input as inputs
+from kwin_mcp.core import AutomationEngine
+from kwin_mcp.models import WindowSelector
+
+from ._atspi_tree import Node, install, kwin_window
+
+RECT = (0, 0, 800, 600)
+
+
+def worker(op, **fields):
+    return ax._handle_request({"op": op, "window_id": "target", **fields})
+
+
+@pytest.fixture
+def twins(monkeypatch):
+    field = Node("", "entry")
+    peer_field = Node("", "document web")
+    frame = Node("Shared", "frame", RECT, [field])
+    peer = Node("Shared", "frame", RECT, [peer_field])
+    app = Node("", "application", children=[peer, frame], pid=42)
+    windows = [kwin_window(42, name, "Shared", list(RECT)) for name in ("peer", "target")]
+    install(monkeypatch, [app], windows)
+    callbacks = {}
+
+    def listen(callback):
+        def register(kind):
+            callbacks[kind] = callback
+            return True
+
+        return SimpleNamespace(register=register)
+
+    monkeypatch.setattr(ax.Atspi, "EventListener", SimpleNamespace(new=listen), raising=False)
+    monkeypatch.setattr(ax, "_ACTIVATION", ax.ActivationTracker())
+    state = SimpleNamespace(
+        now=10.0,
+        windows=windows,
+        frame=frame,
+        peer=peer,
+        field=field,
+        peer_field=peer_field,
+        app=app,
+    )
+    monkeypatch.setattr(ax.time, "monotonic", lambda: state.now)
+
+    def emit(source, kind="window:activate", value=1):
+        callbacks[kind](SimpleNamespace(source=source, type=kind, detail1=value))
+
+    def activate(source=frame, kind="window:activate", stamp=11.0, value=1):
+        assert worker("prepare_activation")["result"]
+        state.now = 11.1
+        windows[1]["active"] = True
+        if source:
+            emit(source, kind, value)
+        field.states.append("focused")
+        state.now = 11.3
+        worker("confirm_activation", activated_at=stamp)
+
+    state.activate = activate
+    state.emit = emit
+    return state
+
+
+@pytest.mark.parametrize("kind", ["window:activate", "object:state-changed:active"])
+def test_event_and_unique_focused_descendant_only_authorize_paste(twins, kind):
+    twins.activate(kind=kind)
+    ref = worker("paste_focus")["result"]
+    assert ref
+    assert worker("paste_focus", ref=ref)["result"] == ref
+    info = ax._resolve_refs([ref])[0].info
+    assert info is not None and info.window_id is None
+    assert not ax._walk(
+        ax._Criteria(states=("focused",)), ax._WalkLimits(windows=frozenset({"target"}))
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("missing", "activation_missing"),
+        ("early", "activation_missing"),
+        ("expired", "activation_expired"),
+        ("late", "activation_expired"),
+        ("peer", "activation_mismatch"),
+        ("both", "multiple_focused"),
+        ("none", "focus_not_reported"),
+        ("prior", "activation_mismatch"),
+        ("aba", "activation_conflict"),
+        ("loss", "activation_conflict"),
+        ("negative", "activation_missing"),
+        ("focused_only", "activation_missing"),
+        ("unreadable", "focus_unreadable"),
+        ("stale_active", "activation_conflict"),
+    ],
+)
+def test_refuse_incomplete_or_contradictory_evidence(twins, case, reason):
+    if case == "prior":
+        twins.field.states.append("focused")
+    if case == "early":
+        twins.activate(stamp=11.2)
+    elif case in ("missing", "late"):
+        twins.activate(None)
+        if case == "late":
+            twins.now += 4
+            twins.emit(twins.frame)
+    elif case == "negative":
+        twins.activate(kind="object:state-changed:active", value=0)
+    elif case == "focused_only":
+        twins.activate(twins.field, "object:state-changed:focused")
+    else:
+        twins.activate(twins.peer if case == "peer" else twins.frame)
+    if case == "expired":
+        twins.now += 60
+    if case == "both":
+        twins.peer_field.states.append("focused")
+    if case == "none":
+        twins.field.states.clear()
+    if case == "aba":
+        twins.emit(twins.peer)
+        twins.emit(twins.frame)
+    if case == "loss":
+        twins.emit(twins.frame, "window:deactivate")
+    if case == "stale_active":
+        twins.peer.states.append("active")
+    if case == "unreadable":
+        twins.peer.children.append(None)
+    assert worker("paste_focus") == {"ok": True, "result": None, "reason": reason}
+
+
+def test_active_state_alone_cannot_rescue_identical_target(monkeypatch):
+    field = Node("", "entry", states=["focused"])
+    frame = Node("Shared", "frame", RECT, [field], states=["active", "showing"])
+    app = Node("", "application", children=[frame, Node("Shared", "frame", RECT)], pid=42)
+    windows = [
+        kwin_window(42, name, "Shared", list(RECT), active=name == "target")
+        for name in ("peer", "target")
+    ]
+    install(monkeypatch, [app], windows)
+    assert worker("paste_focus")["result"] is None
+
+
+@pytest.mark.parametrize(
+    "change", ["peer", "move", "refocus", "recreate", "unique", "kwin", "restart", "expired"]
+)
+def test_recheck_pins_activation_and_ancestry(twins, change, monkeypatch):
+    twins.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref
+    if change == "peer":
+        twins.peer_field.states.append("focused")
+    elif change == "move":
+        twins.field.parent = twins.peer
+    elif change == "refocus":
+        twins.emit(twins.field, "object:state-changed:focused", 0)
+        twins.emit(twins.field, "object:state-changed:focused")
+    elif change == "recreate":
+        twins.app.children[1] = Node("Shared", "frame", RECT, [twins.field])
+    elif change == "unique":
+        twins.windows.pop(0)
+        twins.app.children.pop(0)
+    elif change == "kwin":
+        twins.windows[1]["active"] = False
+    elif change == "restart":
+        monkeypatch.setattr(ax, "_ACTIVATION", type(ax._ACTIVATION)())
+    else:
+        twins.now += 60
+    assert worker("paste_focus", ref=ref)["result"] is None
+
+
+def test_flatpak_proxy_uses_only_instance_pids(twins, monkeypatch, tmp_path):
+    twins.app.pid = 101
+    for pid in (101, 42):
+        proc = tmp_path / str(pid)
+        proc.mkdir()
+        (proc / "comm").write_text("xdg-dbus-proxy")
+        (proc / "cgroup").write_text("0::/app-flatpak-browser-42.scope")
+    monkeypatch.setattr(ax, "_PROC", tmp_path)
+    twins.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref
+    (tmp_path / "42" / "cgroup").write_text("0::/app-flatpak-browser-43.scope")
+    assert worker("paste_focus", ref=ref)["result"] is None
+
+
+def test_focus_moves_after_ctrl_and_v_is_never_pressed(twins, monkeypatch):
+    twins.activate()
+    engine = AutomationEngine()
+    keys = []
+    ctrl, _ = inputs.chord_keycodes("ctrl+v")
+
+    def emit(_device, code, state):
+        keys.append((code, state))
+        if state:
+            twins.field.states.clear()
+            twins.peer_field.states.append("focused")
+
+    inp = object.__new__(inputs.InputBackend)
+    client = SimpleNamespace(
+        _live_device=lambda _: 1,
+        _emit_key=emit,
+        keyboard_key=lambda code, state: emit(1, code, state),
+    )
+    monkeypatch.setattr(inp, "_client", client, raising=False)
+    monkeypatch.setattr(inp, "check_not_held", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        inp,
+        "paste_offer",
+        lambda _t, _env, key, deadline, guard: inp.guarded_paste_key(key, deadline, guard),
+    )
+    monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
+    monkeypatch.setattr(engine, "_session_env", dict)
+    monkeypatch.setattr(
+        engine, "_run_atspi", lambda op, **kw: ax._handle_request(dict(op=op, **kw))
+    )
+    monkeypatch.setattr(
+        engine,
+        "_run_kwin_query",
+        lambda _: {"ok": True, "result": {"current": "desk", "active": "target"}},
+    )
+    reply = engine._paste_key(
+        dict(window_id="target", workspace="desk", deadline=24.0, keys="ctrl+v", text="")
+    )
+    assert reply["dispatch"] == "rejected"
+    assert keys == [(ctrl, 1), (ctrl, 0)]
+
+
+@pytest.mark.parametrize(
+    "transition,observed,success", [(True, True, True), (False, True, False), (True, False, False)]
+)
+def test_window_focus_brackets_confirmed_transition(
+    twins, monkeypatch, transition, observed, success
+):
+    engine = AutomationEngine()
+    monkeypatch.setattr(engine, "_require_control", lambda: None)
+    monkeypatch.setattr(engine, "_capture", lambda *_: ([], []))
+
+    def query(request):
+        if request["op"] == "windows":
+            return {"ok": True, "result": twins.windows}
+        assert request["op"] == "activate"
+        twins.now = 11.1
+        twins.windows[1]["active"] = observed
+        twins.emit(twins.frame)
+        twins.field.states.append("focused")
+        return {
+            "ok": True,
+            "result": {"found": True, "transitioned": transition, "activated_at": 11.0},
+        }
+
+    monkeypatch.setattr(engine, "_run_kwin_query", query)
+    monkeypatch.setattr(
+        engine, "_run_atspi", lambda op, **kw: ax._handle_request(dict(op=op, **kw))
+    )
+    engine.window_focus(WindowSelector(id="target"))
+    assert bool(worker("paste_focus")["result"]) is success
+
+
+def test_companion_notifications_for_one_frame_are_allowed(twins):
+    twins.activate()
+    twins.emit(twins.frame, "object:state-changed:active")
+    twins.emit(twins.field, "object:state-changed:focused")
+    assert worker("paste_focus")["result"]
+
+
+@pytest.mark.parametrize("change", ["deactivate", "focus", "kwin", "expired"])
+def test_evidence_invalidated_during_scan_is_never_returned(twins, monkeypatch, change):
+    twins.activate()
+
+    def snapshots():
+        yield twins.windows, ""
+        if change == "deactivate":
+            twins.emit(twins.frame, "window:deactivate")
+        elif change == "focus":
+            twins.emit(twins.field, "object:state-changed:focused", 0)
+        elif change == "kwin":
+            twins.windows[1]["active"] = False
+        else:
+            twins.now += 31
+        yield twins.windows, ""
+
+    monkeypatch.setattr(ax, "_kwin_windows", iter(snapshots()).__next__)
+    assert worker("paste_focus")["result"] is None
+
+
+@pytest.mark.parametrize("change", ["pid", "peer", "preexisting_active", "overflow"])
+def test_inconsistent_identity_or_incomplete_history_refused(twins, change):
+    if change == "preexisting_active":
+        twins.frame.states.append("active")
+    twins.activate()
+    if change == "pid":
+        twins.app.pid = 43
+        for w in twins.windows:
+            w["pid"] = 43
+    elif change == "overflow":
+        for _ in range(129):
+            twins.emit(twins.field, "object:state-changed:focused")
+    elif change == "peer":
+        ref = worker("paste_focus")["result"]
+        assert ref
+        replacement = Node("Shared", "frame", RECT)
+        replacement.parent = twins.app
+        twins.app.children[0] = replacement
+        assert worker("paste_focus", ref=ref)["result"] is None
+        return
+    assert worker("paste_focus")["result"] is None
+
+
+def test_only_transitioning_script_reply_has_a_monotonic_boundary(monkeypatch):
+    from kwin_mcp import geometry
+
+    def report(script, timeout, *, received_at):
+        assert "workspace.activeWindow !== w" in script
+        assert "workspace.activeWindow === w" in script
+        received_at.append(12.5)
+        return next(replies)
+
+    replies = iter(['{"found":true,"transitioned":true}', '{"found":true,"transitioned":false}'])
+    monkeypatch.setattr(geometry, "run_kwin_script", report)
+    assert geometry.activate("target")["activated_at"] == 12.5
+    assert "activated_at" not in geometry.activate("target")
+
+
+@pytest.mark.parametrize("case", ["early_peer", "deactivated_source", "no_transition"])
+def test_reordered_or_unconfirmed_history_is_not_a_match(twins, case):
+    assert worker("prepare_activation")["result"]
+    twins.now = 10.5
+    if case == "early_peer":
+        twins.emit(twins.peer)
+    twins.windows[1]["active"] = True
+    twins.now = 11.1
+    if case == "deactivated_source":
+        twins.emit(twins.frame, "window:deactivate")
+    twins.emit(twins.frame)
+    twins.field.states.append("focused")
+    if case != "no_transition":
+        worker("confirm_activation", activated_at=11.0)
+    assert worker("paste_focus")["result"] is None

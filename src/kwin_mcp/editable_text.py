@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from kwin_mcp.paste_activation import ActivationRefusedError
+
 MAX_BYTES = 1024 * 1024
 READ_CHARS = 32768
 PASTE_WALK_S = 8.0
@@ -18,6 +20,10 @@ FOCUS_REASONS = frozenset(
         "walk_truncated",
         "frame_changed",
         "ambiguous_frames",
+        "activation_missing",
+        "activation_expired",
+        "activation_conflict",
+        "activation_mismatch",
         "focus_unreadable",
         "focus_not_reported",
         "multiple_focused",
@@ -36,6 +42,15 @@ class FocusDiagnostics:
 
 def paste_focus(request: dict[str, Any], diagnostics: FocusDiagnostics | None = None) -> str | None:
     """Bind or recheck the focused accessible in the authorized window without reading text."""
+    report = diagnostics or FocusDiagnostics()
+    try:
+        return _paste_focus(request, report)
+    except ActivationRefusedError as exc:
+        report.reason = str(exc)
+        return None
+
+
+def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | None:
     from kwin_mcp.accessibility import (
         _REFS,
         _Criteria,
@@ -45,7 +60,6 @@ def paste_focus(request: dict[str, Any], diagnostics: FocusDiagnostics | None = 
         _WalkLimits,
     )
 
-    report = diagnostics or FocusDiagnostics()
     window_id = request["window_id"]
     ref = request.get("ref")
     if ref is not None:

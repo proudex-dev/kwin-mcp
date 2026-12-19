@@ -158,16 +158,20 @@ callDBus("{sink}", "{path}", "{sink}", "Report", JSON.stringify({
 _ACTIVATE_SCRIPT_TEMPLATE = """
 var target = {window_id};
 var found = false;
+var transitioned = false;
 var windows = workspace.windowList();
 for (var i = 0; i < windows.length; i++) {
     var w = windows[i];
     if (String(w.internalId) === target) {
+        var changed = workspace.activeWindow !== w;
         workspace.activeWindow = w;
+        transitioned = changed && workspace.activeWindow === w;
         found = true;
         break;
     }
 }
-callDBus("{sink}", "{path}", "{sink}", "Report", JSON.stringify({found: found}));
+callDBus("{sink}", "{path}", "{sink}", "Report",
+         JSON.stringify({found: found, transitioned: transitioned}));
 """
 
 # Direct geometry change by exact KWin internalId.
@@ -498,7 +502,9 @@ def _parse_windows(payload: str) -> list[KWinWindow]:
     return windows
 
 
-def run_kwin_script(js_source: str, timeout: float = 5.0) -> str:
+def run_kwin_script(
+    js_source: str, timeout: float = 5.0, *, received_at: list[float] | None = None
+) -> str:
     """Run a KWin script and return the payload it reports back over D-Bus.
 
     ``{sink}`` and ``{path}`` placeholders in the source are replaced with the
@@ -529,6 +535,8 @@ def run_kwin_script(js_source: str, timeout: float = 5.0) -> str:
     class _Sink(dbus.service.Object):
         @dbus.service.method(sink_name, in_signature="s", out_signature="")
         def Report(self, payload: str) -> None:  # noqa: N802 - D-Bus method name
+            if received_at is not None:
+                received_at.append(time.monotonic())
             received.append(str(payload))
 
     sink = _Sink(bus, SINK_PATH)
@@ -544,8 +552,20 @@ def run_kwin_script(js_source: str, timeout: float = 5.0) -> str:
 
         context = GLib.MainContext.default()
         deadline = time.monotonic() + timeout
-        while not received and time.monotonic() < deadline:
-            context.iteration(False) or time.sleep(0.005)
+        if received_at is None:
+            while not received and time.monotonic() < deadline:
+                context.iteration(False) or time.sleep(0.005)
+        else:
+            # Do not sleep through the activation reply while the independent
+            # AT-SPI worker is already receiving events.
+            timer = GLib.timeout_source_new(max(1, int(timeout * 1000)))
+            timer.set_callback(lambda *_: False)
+            timer.attach(context)
+            try:
+                while not received and not timer.is_destroyed() and time.monotonic() < deadline:
+                    context.iteration(True)
+            finally:
+                timer.destroy()
     finally:
         with contextlib.suppress(dbus.DBusException):
             scripting.unloadScript(str(script_path))
@@ -723,13 +743,17 @@ def select_one(windows: list[Window], selector: WindowSelector) -> Window:
 def activate(window_id: str, timeout: float = 5.0) -> dict[str, object]:
     """Activate the window with exactly this id, of any kind.
 
-    Returns ``{"found": bool}``; nothing is activated when no window has the id.
+    Timestamp the compositor reply before script teardown. Only an actual
+    transition confirmed inside the script can start a paste evidence window.
     """
     script = _render_script(_ACTIVATE_SCRIPT_TEMPLATE, {"window_id": window_id})
-    payload = json.loads(run_kwin_script(script, timeout))
+    received_at: list[float] = []
+    payload = json.loads(run_kwin_script(script, timeout, received_at=received_at))
     if not isinstance(payload, dict) or not isinstance(payload.get("found"), bool):
         msg = f"KWin returned a malformed activation result: {payload!r}"
         raise RuntimeError(msg)
+    if payload["found"] and payload.get("transitioned") is True:
+        payload["activated_at"] = received_at[0]
     return payload
 
 

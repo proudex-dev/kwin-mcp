@@ -1660,11 +1660,37 @@ class AutomationEngine:
         _check_selector(window)
         self._require_control()
         target = select_one(self._windows(), window)
+        # Subscribe and sample focus before the compositor transition. A missing
+        # accessibility bus must not prevent ordinary window activation.
+        prepared = False
+        with contextlib.suppress(RuntimeError):
+            prepared = (
+                self._run_atspi(
+                    "prepare_activation", window_id=target.id, retry=False, timeout_s=2
+                ).get("result")
+                is True
+            )
         resp = self._run_kwin_query({"op": "activate", "window_id": target.id})
         if not resp["ok"]:
             msg = f"Failed to focus {target.id!r}: {resp['error']}"
             raise RuntimeError(msg)
         observed, observation_error = self._observe_window(target.id)
+        result = resp.get("result") or {}
+        if (
+            prepared
+            and observed
+            and observed.active
+            and result.get("transitioned") is True
+            and "activated_at" in result
+        ):
+            with contextlib.suppress(RuntimeError):
+                self._run_atspi(
+                    "confirm_activation",
+                    window_id=target.id,
+                    activated_at=result["activated_at"],
+                    retry=False,
+                    timeout_s=2,
+                )
         frames, warnings = self._capture(capture)
         return WindowFocusResult(
             window_id=target.id,
