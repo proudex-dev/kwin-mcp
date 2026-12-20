@@ -276,7 +276,7 @@ def test_only_input_focused_below_overlay(ordinary, role):
 
 
 @pytest.mark.parametrize("role", ["popup", "menu", "dialog", "list-box", "window", "panel"])
-@pytest.mark.parametrize("states", [["showing"], ["focused"]])
+@pytest.mark.parametrize("states", [["active"], ["focused"]])
 def test_unattributed_top_level_blocks_paste(ordinary, role, states):
     ref = paste_focus(TARGET)
     assert ref
@@ -325,3 +325,108 @@ def test_kwin_popup_without_accessible_fails_closed(ordinary, owner):
     popup.update(popup=True, transient=True, transientFor=owner)
     ordinary.windows.append(popup)
     assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("role", ["dialog", "file chooser", "alert", "frame"])
+def test_dialog_target_but_not_its_popup(ordinary, role):
+    ordinary.frame.role = role
+    ordinary.windows[0].update(
+        dialog=True, modal=True, transient=True, transientFor="main", normal=False
+    )
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref}) == ref
+    popup = kwin_window(42, "popup", "", [0, 0, 150, 100])
+    popup.update(popup=True, transientFor="target")
+    ordinary.windows.append(popup)
+    assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("role", ["popup menu", "list box", "panel"])
+def test_unsupported_target_role(ordinary, role):
+    # A background transient owner does not make a menu a valid target.
+    ordinary.windows.append(kwin_window(42, "main", "B", [0, 0, 900, 700]))
+    ordinary.windows[0].update(transient=True, transientFor="main")
+    ordinary.frame.role = role
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("role", ["dialog", "list", "list item", "list box"])
+def test_document_ancestors_but_not_native_overlay(ordinary, role):
+    frame = ordinary.frame
+    inside = Node("", role, children=[ordinary.field])
+    doc = Node("", "document web", children=[inside], parent=frame)
+    frame.children[:] = [doc]
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref}) == ref
+    frame.children[:] = [Node("", role, children=[doc], parent=frame)]
+    assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus(TARGET) is None
+
+
+def test_qt_inline_rename(ordinary, monkeypatch):
+    monkeypatch.setattr(ordinary.app, "get_toolkit_name", lambda: "Qt", raising=False)
+    ordinary.field.role = "text"
+    ordinary.field.states.append("editable")
+    view = Node(
+        "",
+        "list",
+        children=[Node("", "list item", children=[ordinary.field])],
+        parent=ordinary.frame,
+    )
+    ordinary.frame.children[:] = [view]
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref}) == ref
+    view.role = "popup menu"
+    assert paste_focus({**TARGET, "ref": ref}) is None
+
+
+@pytest.mark.parametrize("role", ["dialog", "window", "list box"])
+@pytest.mark.parametrize("states", [[], ["showing"]])
+def test_retained_top_needs_complete_empty_focus_scan(ordinary, role, states):
+    app = ordinary.app
+    child = Node("", "document web")
+    top = Node("", role, (0, 0, 856, 88), [child], states=states, parent=app)
+    app.children.append(top)
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref}) == ref
+    child.states.append("focused")
+    assert paste_focus({**TARGET, "ref": ref}) is None
+    child.states[:] = ["defunct"]
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("fault", ["active", "owned", "focused"])
+def test_other_top_and_target_focus_conflicts(ordinary, monkeypatch, fault):
+    other = Node("B", "frame", RECT, parent=ordinary.app)
+    ordinary.app.children.append(other)
+    ordinary.windows.append(kwin_window(42, "other", "B", list(RECT)))
+    if fault == "owned":
+        relation = SimpleNamespace(
+            get_relation_type=lambda: SimpleNamespace(value_nick="popup-for"),
+            get_n_targets=lambda: 1,
+            get_target=lambda _: ordinary.frame,
+        )
+        monkeypatch.setattr(other, "get_relation_set", lambda: [relation], raising=False)
+    elif fault == "active":
+        other.states.append("active")
+    else:
+        ordinary.frame.states.append("focused")
+    assert paste_focus(TARGET) is None
+
+
+def test_inactive_first_snapshot_cannot_be_repaired_by_second(ordinary, monkeypatch):
+    snapshots = iter(([dict(ordinary.windows[0], active=False)], ordinary.windows))
+    monkeypatch.setattr(accessibility, "_kwin_windows", lambda: (next(snapshots), ""))
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("pid", [42, 77])
+def test_unreadable_application_name_only_counts_inside_scope(ordinary, monkeypatch, pid):
+    def unreadable():
+        raise RuntimeError
+
+    broken = Node("", "application", pid=pid)
+    monkeypatch.setattr(broken, "get_name", unreadable)
+    install(monkeypatch, [broken, ordinary.app], ordinary.windows)
+    assert bool(paste_focus(TARGET)) == (pid != 42)

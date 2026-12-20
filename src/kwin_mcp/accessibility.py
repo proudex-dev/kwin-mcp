@@ -415,14 +415,14 @@ def _walk(
     scales = _OutputScales()
     desktop = Atspi.get_desktop(0)
     for app in _children(desktop, limits=limits):
+        if scoped and not _owns_window(app, kwin_before, target_pids):
+            continue
         try:
             app_name = app.get_name() or ""
         except Exception:
             limits.unreadable += 1
             continue
         if not criteria.matches_app(app_name):
-            continue
-        if scoped and not _owns_window(app, kwin_before, target_pids):
             continue
         if not limits.admit():
             break
@@ -1482,7 +1482,25 @@ def _focus_hints(frame: Any, limits: _WalkLimits, chromium: bool) -> list[tuple[
     return hints
 
 
-def _focused_descendants(frame: Any, limits: _WalkLimits, chromium: bool) -> list[tuple[Any, int]]:
+def _check_native_ancestors(
+    ancestors: Sequence[Any], field_node: Any, states: list[str], qt: bool, deadline: float
+) -> None:
+    """Check from just below the target down to the web content boundary."""
+    inline = qt and "editable" in states and field_node.get_role_name() in {"text", "entry"}
+    for ancestor in ancestors:
+        if time.monotonic() >= deadline:
+            raise ActivationRefusedError("focus_unreadable")
+        role = _normalized_role(ancestor.get_role_name())
+        if role == "document web":
+            break
+        if inline and role in {"list", "list item"}:
+            continue
+        _check_paste_role(role)
+
+
+def _focused_descendants(
+    frame: Any, limits: _WalkLimits, chromium: bool, qt: bool = False
+) -> list[tuple[Any, int]]:
     """Count competing focus even when it cannot itself receive paste."""
     if not limits.admit() or "focused" in _fresh_states(frame):
         raise ActivationRefusedError("focus_unreadable")
@@ -1509,10 +1527,7 @@ def _focused_descendants(frame: Any, limits: _WalkLimits, chromium: bool) -> lis
                 if kind == "input":
                     # A popup can leave focus solely on its child. Check the
                     # enumerated path here and the live parent chain at commit.
-                    for ancestor in path[:-1]:
-                        if time.monotonic() >= limits.deadline:
-                            raise ActivationRefusedError("focus_unreadable")
-                        _check_paste_role(ancestor.get_role_name())
+                    _check_native_ancestors(path[1:-1], node, states, qt, limits.deadline)
                 if kind != "local":
                     found.append((node, depth))
                     if len(found) > 1:
@@ -1805,9 +1820,10 @@ def _check_paste_toplevels(
     windows: list[KWinWindow],
     pids: frozenset[int],
     target: str,
-    deadline: float,
+    limits: _WalkLimits,
 ) -> None:
-    """A transient must have positive evidence tying it to a background frame."""
+    """Check native overlays and prove retained windowless trees are idle."""
+    deadline = limits.deadline
     live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
 
     def transient(w: KWinWindow) -> bool:
@@ -1819,7 +1835,11 @@ def _check_paste_toplevels(
         if w["id"] != target and w["normal"] and _eligible(w) and not transient(w)
     }
     for w in live:
-        if transient(w) and (w["id"] == target or w["transientFor"] not in background):
+        if w["id"] == target:
+            if w["popup"]:
+                raise ActivationRefusedError("activation_conflict")
+            continue
+        if transient(w) and w["transientFor"] not in background:
             raise ActivationRefusedError("activation_conflict")
 
     frames = []
@@ -1845,6 +1865,14 @@ def _check_paste_toplevels(
         ):
             if top != frame:
                 frames.append(top)
+            continue
+        if top == frame and role in {"dialog", "file chooser", "alert"}:
+            continue
+        if top != frame and owner is None and window is None and reason != "ambiguous":
+            # Even Chromium document focus vetoes this exception. Showing
+            # alone is unreliable for retained omnibox and toolkit popups.
+            if "focused" in states or _focused_descendants(top, limits, chromium=False):
+                raise ActivationRefusedError("activation_conflict")
             continue
         if top == frame:
             raise ActivationRefusedError("activation_conflict")
@@ -1874,13 +1902,14 @@ def _bind_paste_focus(
     assert mapping.window is not None
     window = mapping.window
     target = window["id"]
-    _check_paste_toplevels(children, frame, kwin, pids, target, limits.deadline)
+    _check_paste_toplevels(children, frame, kwin, pids, target, limits)
+    qt = (getattr(app, "get_toolkit_name", lambda: "")() or "").casefold() == "qt"
     chromium = _chromium(app)
     candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
     focused = [
         (top, node, depth)
         for top in candidates
-        for node, depth in _focused_descendants(top, limits, chromium)
+        for node, depth in _focused_descendants(top, limits, chromium, qt)
     ]
     if not focused:
         raise ActivationRefusedError("focus_not_reported")
@@ -1897,23 +1926,27 @@ def _bind_paste_focus(
             if [w["id"] for w in after if w["active"]] != [target]:
                 return False
             node = field_node
+            ancestors = []
             for _ in range(depth - 1):
                 if time.monotonic() >= limits.deadline:
                     return False
                 node = node.get_parent()
-                _check_paste_role(node.get_role_name())
+                ancestors.append(node)
+            if node != frame:
+                return False
             current = _toplevels(app, limits)
             if current != children or frame.get_parent() != app:
                 return False
-            _check_paste_toplevels(current, frame, after, pids, target, limits.deadline)
+            _check_paste_toplevels(current, frame, after, pids, target, limits)
             # Ordinary mappings have no separate frame verifier. Even a
             # stable list of proxies can change which one matches the target.
             if verify_frame is None and _candidates(current, pids, window, limits) != [frame]:
                 return False
             states = _fresh_states(field_node)
+            ancestors.reverse()
+            _check_native_ancestors(ancestors[1:], field_node, states, qt, limits.deadline)
             return (
-                node == frame
-                and "focused" in states
+                "focused" in states
                 and _focus_kind(field_node.get_role_name(), states, chromium) == "input"
                 and (verify_frame is None or verify_frame(after))
                 and time.monotonic() < limits.deadline

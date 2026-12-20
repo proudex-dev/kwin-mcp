@@ -225,7 +225,7 @@ def test_focus_change_rejects_before_v_or_is_uncertain_without_replay(
         if change == "window":
             view["active"] = "peer"
         elif change == "dropdown":
-            chrome.app.children.append(Node("", "list box", parent=chrome.app))
+            chrome.app.children.append(Node("", "list box", states=["active"], parent=chrome.app))
         elif change == "popup":
             add_focus(chrome.frame, "popup menu")
         else:
