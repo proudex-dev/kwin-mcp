@@ -969,7 +969,7 @@ def _dispatch(request: Mapping[str, object]) -> object:
         return window_snapshot()
     if op == "activate_cas":
         deadline = request["deadline"]
-        if not isinstance(deadline, (int, float)):
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
             raise ValueError("Invalid activation deadline")
         remaining = deadline - time.monotonic()
         if remaining <= 0:

@@ -2635,12 +2635,16 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         try:
             valid = (
                 pending is not None
+                and type(request.get("deadline")) in (int, float)
                 and pending[:2] == (request["window_id"], request["ref"])
                 and pending[2](request["deadline"])
             )
         except Exception:
             valid = False
         return {"ok": True, "result": valid}
+
+    if "deadline" in request and type(request["deadline"]) not in (int, float):
+        return {"ok": False, "error": "Invalid deadline"}
 
     if op == "query":
         try:

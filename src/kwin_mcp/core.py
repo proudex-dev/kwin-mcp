@@ -756,7 +756,7 @@ class AutomationEngine:
                 # probe, spawn, retry or wait for worker teardown with Ctrl down.
                 proc = self._atspi_proc
                 end = kwargs.get("deadline")
-                if not isinstance(end, (int, float)):
+                if isinstance(end, bool) or not isinstance(end, (int, float)):
                     return {"ok": True, "result": False}
                 timeout_s = min(timeout_s, end - time.monotonic())
                 if proc is None or self._late_atspi_reply is not None or timeout_s <= 0:
@@ -1017,8 +1017,10 @@ class AutomationEngine:
         """Run a KWin scripting query in a subprocess bound to the session bus."""
         timeout = _KWIN_QUERY_TIMEOUT_S
         request = request.copy()
-        end = request.pop("guard_deadline", None)
-        if isinstance(end, float):
+        if "guard_deadline" in request:
+            end = request.pop("guard_deadline")
+            if isinstance(end, bool) or not isinstance(end, (int, float)):
+                return {"ok": False, "error": "Invalid window guard deadline"}
             timeout = min(timeout, end - time.monotonic())
             if timeout <= 0:
                 return {"ok": False, "error": "Window guard expired"}
@@ -1578,6 +1580,8 @@ class AutomationEngine:
             self._require_control()
         except RuntimeError:
             return {"dispatch": "rejected", "reason": "control_unavailable"}
+        if type(fields["deadline"]) not in (int, float):
+            return {"dispatch": "rejected", "reason": "deadline_expired"}
         seconds = min(15, fields["deadline"] - time.monotonic())
         if seconds <= 0:
             return {"dispatch": "rejected", "reason": "deadline_expired"}
@@ -1752,6 +1756,8 @@ class AutomationEngine:
         except RuntimeError:
             return {"dispatch": "refused"}
         target, deadline = fields["window_id"], fields["deadline"]
+        if type(deadline) not in (int, float):
+            return {"dispatch": "refused"}
         prepared = self._prepare_activation(target, deadline, fields["expected"])
         if time.monotonic() >= deadline:
             return {"dispatch": "refused"}
@@ -2323,6 +2329,8 @@ class AutomationEngine:
     def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
         chord = fields["keys"]
         deadline = fields["deadline"]
+        if type(deadline) not in (int, float):
+            return {"dispatch": "rejected", "reason": "deadline_expired"}
 
         reason = "input_unavailable"
 
