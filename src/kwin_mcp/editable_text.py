@@ -48,6 +48,7 @@ class FocusDiagnostics:
     unreadable: int = 0
     text_digest: str | None = None
     post_detail: str = ""
+    scan: Any = None
 
 
 def _paste_digest(node: Any, role: str, insert: str | None, *, proxy: bool = False) -> str | None:
@@ -122,6 +123,8 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
     if ref is not None:
         limits.start()
         after = request.get("after_paste", False)
+        if after:
+            report.scan = limits
         limits.arm_paste = not after and "insert" in request
 
         def observe(node: Any, role: str) -> None:

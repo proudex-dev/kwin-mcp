@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import gi
 
+from kwin_mcp import post_snapshot
 from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import TEXT_INPUT_ROLES
 from kwin_mcp.models import (
@@ -246,6 +247,7 @@ class _PasteBaseline:
     tops: list[Any]
     removable: list[Any]
     browser_ui: bool
+    window_state: dict
     windows: set[tuple[int, str]]
     popups: set[tuple[int, str]]
 
@@ -350,6 +352,8 @@ class _WalkLimits:
     paste_mapping_error: str = ""
     post_paste_field: Any | None = None
     post_detail: str = ""
+    post_view: tuple[list[Any], list[KWinWindow], frozenset[int]] | None = None
+    post_focus: list[tuple[Any, Any, list[str], list[Any]]] = field(default_factory=list)
     field_focus_proxy: Any | None = None
     arm_paste: bool = False
     paste_guard: Callable[[float, str], bool] | None = None
@@ -1582,6 +1586,8 @@ def _focused_descendants(
             ):
                 limits.idle_editors.append(node)
             if "focused" in states:
+                if limits.post_paste_field is not None and len(limits.post_focus) < 16:
+                    limits.post_focus.append((frame, node, states, path[-256:]))
                 kind = _focus_kind(node.get_role_name(), states, chromium)
                 hint = (node, depth, kind)
                 if hint in hints:
@@ -2184,6 +2190,8 @@ def _bind_paste_focus(
         after: list[KWinWindow], budget: _WalkLimits = limits, *, held: bool = False
     ) -> bool:
         try:
+            if budget.post_paste_field is not None:
+                budget.post_view = children, after, pids
             if [w["id"] for w in after if w["active"]] != [target]:
                 return False
             node = field_node
@@ -2196,6 +2204,8 @@ def _bind_paste_focus(
             if node != frame:
                 return False
             current = _toplevels(app, budget)
+            if budget.post_paste_field is not None:
+                budget.post_view = current, after, pids
             if frame.get_parent() != app:
                 return False
             if held:
@@ -2227,6 +2237,7 @@ def _bind_paste_focus(
                     and all(
                         _normalized_role(a.get_role_name()) != "document web" for a in ancestors
                     ),
+                    post_snapshot.window_baseline(after, target, pids),
                     {(w["pid"], w["id"]) for w in after if w["pid"] in pids and not w["deleted"]},
                     {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
                 )
@@ -2329,6 +2340,8 @@ def _resolve_app(
         return frozenset({pid}), _unmapped("window-set-mismatch"), children
 
     pids = _window_pids(pid, kwin)
+    if limits is not None and limits.post_paste_field is not None:
+        limits.post_view = children, kwin, pids
     mappings: list[_WindowMapping] = []
     poisoned = False
     for child in children:
@@ -2849,6 +2862,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     op = request.get("op", "")
     # Only the immediate next worker request can use a completed pre-Ctrl scan.
     pending, _REFS.paste_guard = _REFS.paste_guard, None
+    if op == "paste_structure":
+        return {"ok": True, "result": post_snapshot.capture(request)}
     if op != "paste_focus" or not request.get("after_paste"):
         _REFS.paste_baseline = None
     if op == "paste_guard":
@@ -2911,9 +2926,20 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
 
         diagnostics = FocusDiagnostics()
         ref = paste_focus(request, diagnostics)
-        if ref is None:
-            return {"ok": True, "result": None, "reason": diagnostics.reason}
         result: dict[str, Any] = {"ok": True, "result": ref}
+        if request.get("after_paste") and (
+            ref is None
+            or (
+                "final_expected" in request
+                and (
+                    not diagnostics.text_digest
+                    or request["final_expected"] != diagnostics.text_digest
+                )
+            )
+        ):
+            result["post_structure"] = post_snapshot.capture(request, diagnostics.scan)
+        if ref is None:
+            return {**result, "reason": diagnostics.reason}
         if diagnostics.text_digest is not None:
             result["text_digest"] = diagnostics.text_digest
         if diagnostics.post_detail:
