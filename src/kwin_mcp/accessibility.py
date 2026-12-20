@@ -358,6 +358,7 @@ class _WalkLimits:
     arm_paste: bool = False
     paste_guard: Callable[[float, str], bool] | None = None
     removable: list[Any] = field(default_factory=list)
+    editable_tops: list[Any] = field(default_factory=list)
     idle_editors: list[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1576,6 +1577,9 @@ def _focused_descendants(
             if not limits.admit():
                 raise ActivationRefusedError("focus_unreadable")
             states = _fresh_states(node)
+            # Removal eligibility must not depend on the bounded peer sample.
+            if "editable" in states and frame not in limits.editable_tops:
+                limits.editable_tops.append(frame)
             # Retain a constant-size veto for conflicting editable peers even
             # when Collection is empty. Never enumerate descendants under Ctrl.
             if (
@@ -1932,12 +1936,14 @@ def _completion_list(top: Any, field_node: Any, limits: _WalkLimits) -> bool:
 
 
 def _valid_top_change(
-    before: list[Any], after: list[Any], removable: list[Any], extra: Any
+    before: list[Any], after: list[Any], removable: list[Any], extra: Any, field_node: Any
 ) -> bool:
     """Survivors retain identity, multiplicity and order. Permit one proven addition."""
     if before == after:
         return True
     survivors = [top for top in before if top not in removable or top in after]
+    if len(survivors) != len(before) and not _browser_field(field_node):
+        return False
     if extra is not None and extra not in before and after.count(extra) == 1:
         return survivors == [top for top in after if top != extra]
     return survivors == after
@@ -1954,6 +1960,7 @@ def _check_paste_toplevels(
     held: bool = False,
 ) -> tuple[KWinWindow | None, Any | None]:
     """Check native overlays and identify any post-transfer completion."""
+    limits.removable.clear()
     deadline = limits.deadline
     live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
 
@@ -2066,9 +2073,10 @@ def _check_paste_toplevels(
                 not held and _focused_descendants(top, limits, chromium=False)
             ):
                 raise ActivationRefusedError("activation_conflict")
-            # The full scan proved the subtree idle. The held check only
-            # revalidates top-level state and mapping, never walks descendants.
-            if rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window":
+            # The held check inherits every editable veto from the full scans.
+            if top not in limits.editable_tops and (
+                rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window"
+            ):
                 limits.removable.append(top)
             continue
         if top == frame:
@@ -2100,7 +2108,9 @@ def _check_paste_toplevels(
             expected = expected | {(dropdown["pid"], dropdown["id"])}
         if {(w["pid"], w["id"]) for w in live} != expected:
             raise ActivationRefusedError("frame_changed")
-        if not _valid_top_change(baseline.tops, children, baseline.removable, completion_top):
+        if not _valid_top_change(
+            baseline.tops, children, baseline.removable, completion_top, field_node
+        ):
             raise ActivationRefusedError("popup_unlinked")
     if dropdown is not None or completion_top is not None:
         limits.post_detail = "target_popup_tolerated"
@@ -2217,7 +2227,11 @@ def _bind_paste_focus(
                 current, frame, after, pids, target, budget, held=held
             )
             if not _valid_top_change(
-                children, current, idle_tops if budget.post_paste_field is not None else [], extra
+                children,
+                current,
+                idle_tops if budget.post_paste_field is not None else [],
+                extra,
+                field_node,
             ):
                 return False
             # Ordinary mappings have no separate frame verifier. Even a
@@ -2290,7 +2304,8 @@ def _bind_paste_focus(
                 return False
             if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
                 return False
-            valid = verify(after, _WalkLimits(deadline=deadline), held=True)
+            held_limits = _WalkLimits(deadline=deadline, editable_tops=limits.editable_tops)
+            valid = verify(after, held_limits, held=True)
             if not valid:
                 _REFS.paste_baseline = None
             return valid

@@ -1278,3 +1278,60 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
                 "frame_changed",
             }
             assert "final_readback" not in reply["timings_ms"]
+
+
+@pytest.mark.parametrize(
+    ("page", "combo", "mode"),
+    [
+        (True, True, "mirror"),
+        (True, False, "mirror"),
+        *(
+            (page, True, mode)
+            for page in (True, False)
+            for mode in ("stale_atspi", "honest_focus_then_back")
+        ),
+    ],
+)
+def test_removed_top_cannot_hide_a_misdirected_paste(chrome, monkeypatch, page, combo, mode):
+    field = chrome.field
+    field.states.extend(["editable", "supports-autocompletion"])
+    field.text = "ab"
+    holder = Node("", "combo box", children=[field]) if combo else field
+    other = Node("", "entry", states=["editable"])
+    container = Node(
+        "",
+        "document web" if page else "tool bar",
+        children=[holder, other],
+        parent=chrome.frame,
+    )
+    chrome.frame.children[0] = container
+    entry = Node("", "entry", states=["editable"])
+    removed = Node(
+        "",
+        "frame",
+        (0, 0, 856, 89),
+        parent=chrome.app,
+        children=[] if mode == "mirror" else [Node("", "panel", children=[entry])],
+    )
+    chrome.app.children.append(removed)
+    chrome.activate()
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+
+    def divert(_view):
+        # D targets another page field. E targets the closing top after the held guard.
+        destination = other if mode == "mirror" else entry
+        if mode == "honest_focus_then_back":
+            field.states.remove("focused")
+            destination.states.append("focused")
+        destination.text = "x"
+        field.text = "axb"
+        chrome.app.children.remove(removed)
+        if mode == "honest_focus_then_back":
+            field.states.append("focused")
+
+    reply, keys = run_paste(chrome, monkeypatch, "v", divert)
+    assert len(keys) == 4 and field.text == "axb"
+    assert reply["dispatch"] == "uncertain"
+    assert reply["subreason"] == "post_focus"
+    assert reply["post_focus_detail"] == "popup_unlinked"

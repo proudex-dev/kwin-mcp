@@ -31,5 +31,7 @@ and the two buses do not provide an atomic cross-bus snapshot.
 - The wrapped Chromium exception requires an editable browser UI field
   with autocomplete support, a unique controlled list, bidirectional parent
   links and an unfocused subtree. A reverse popup link alone cannot prove
-  a wrapped completion. Only proven idle, unmapped surfaces can disappear.
+  a wrapped completion. Only browser UI fields can tolerate disappearance of an
+  unfocused, unmapped surface. Any editable descendant seen in the full
+  scan disqualifies that surface, even if the final text matches.
   A new foreign tooltip still refuses with `popup_foreign_tooltip`.
