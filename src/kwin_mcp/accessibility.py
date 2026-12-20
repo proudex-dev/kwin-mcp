@@ -2063,9 +2063,16 @@ def _bind_paste_focus(
 
             if not valid_deadline(deadline) or not workspace or time.monotonic() >= deadline:
                 return False
-            current, active, after = paste_snapshot(deadline)
-            if (current, active) != (workspace, target) or time.monotonic() >= deadline:
-                return False
+            try:
+                current, active, after = paste_snapshot(deadline)
+            except TimeoutError:
+                raise ActivationRefusedError("deadline_expired") from None
+            except Exception:
+                raise ActivationRefusedError("window_query_failed") from None
+            if time.monotonic() >= deadline:
+                raise ActivationRefusedError("deadline_expired")
+            if (current, active) != (workspace, target):
+                raise ActivationRefusedError("window_not_focused")
             if _window_pids(app.get_process_id(), after) != pids:
                 return False
             if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
@@ -2645,6 +2652,11 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 and pending[:2] == (request["window_id"], request["ref"])
                 and pending[2](request["deadline"], request["workspace"])
             )
+        except ActivationRefusedError as exc:
+            detail = str(exc)
+            if detail in ("deadline_expired", "window_query_failed", "window_not_focused"):
+                return {"ok": True, "result": False, "reason": detail}
+            valid = False
         except Exception:
             valid = False
         return {"ok": True, "result": valid}

@@ -767,13 +767,15 @@ class AutomationEngine:
                 if not valid_deadline(end):
                     return {"ok": True, "result": False}
                 timeout_s = min(timeout_s, end - time.monotonic())
-                if proc is None or self._late_atspi_reply is not None or timeout_s <= 0:
-                    return {"ok": True, "result": False}
+                if timeout_s <= 0:
+                    return {"ok": True, "result": False, "reason": "deadline_expired"}
+                if proc is None or self._late_atspi_reply is not None:
+                    return {"ok": True, "result": False, "reason": "window_query_failed"}
                 try:
                     return self._atspi_exchange(proc, line, None, timeout_s)
                 except TimeoutError:
                     self._late_atspi_reply = proc
-                    return {"ok": True, "result": False}
+                    return {"ok": True, "result": False, "reason": "deadline_expired"}
             attempts = 2 if retry else 1
             for attempt in range(attempts):
                 if attempt > 0:
@@ -2341,21 +2343,38 @@ class AutomationEngine:
 
     def _paste_guard(self, window_id: str, workspace: str, ref: str, end: float) -> bool:
         """Use only the worker that completed the full pre-Ctrl scan."""
+        return self._paste_guard_failure(window_id, workspace, ref, end) is None
+
+    def _paste_guard_failure(
+        self, window_id: str, workspace: str, ref: str, end: float
+    ) -> str | None:
         if not valid_deadline(end):
-            return False
+            return "deadline_expired"
         remaining = end - time.monotonic()
         if remaining <= 0:
-            return False
-        reply = self._run_atspi(
-            "paste_guard",
-            retry=False,
-            timeout_s=remaining,
-            deadline=end,
-            window_id=window_id,
-            workspace=workspace,
-            ref=ref,
-        )
-        return self._atspi_result(reply) is True
+            return "deadline_expired"
+        try:
+            reply = self._run_atspi(
+                "paste_guard",
+                retry=False,
+                timeout_s=remaining,
+                deadline=end,
+                window_id=window_id,
+                workspace=workspace,
+                ref=ref,
+            )
+            if time.monotonic() >= end:
+                return "deadline_expired"
+            if self._atspi_result(reply) is True:
+                return None
+            detail = reply.get("reason")
+            if detail in ("deadline_expired", "window_query_failed", "window_not_focused"):
+                return detail
+        except (TimeoutError, _AtspiTimeoutError):
+            return "deadline_expired"
+        except Exception:
+            return "window_query_failed"
+        return "focus_changed"
 
     def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
         chord = fields["keys"]
@@ -2436,8 +2455,13 @@ class AutomationEngine:
 
             def held_guard(end: float) -> bool:
                 nonlocal reason
-                reason = "focus_changed"
-                return self._paste_guard(fields["window_id"], fields["workspace"], ref, end)
+                failure = self._paste_guard_failure(
+                    fields["window_id"], fields["workspace"], ref, end
+                )
+                if failure is not None:
+                    reason = failure
+                    return False
+                return True
 
             def target_unchanged(*, after: bool = False) -> bool:
                 try:
