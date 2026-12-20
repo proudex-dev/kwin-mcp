@@ -28,12 +28,15 @@ from typing import Any, Literal
 from xml.etree import ElementTree
 
 from kwin_mcp import progress
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import FOCUS_REASONS, PASTE_WALK_S
 from kwin_mcp.geometry import script_owner, select_one, select_windows, window_from_kwin
 from kwin_mcp.input import (
     EIS_DISCONNECTED_WARNING,
     InputBackend,
     MouseButton,
+    PasteCleanupError,
+    PasteDiagnostics,
     check_typeable,
     chord_keycodes,
     finger_offsets,
@@ -708,6 +711,8 @@ class AutomationEngine:
     def _atspi_read(
         self, proc: subprocess.Popen[bytes], deadline: float, heartbeat: Callable[[], None] | None
     ) -> dict[str, Any]:
+        if not valid_deadline(deadline):
+            raise TimeoutError
         stdout = proc.stdout
         assert stdout is not None
         fd = stdout.fileno()
@@ -763,16 +768,18 @@ class AutomationEngine:
                 # probe, spawn, retry or wait for worker teardown with Ctrl down.
                 proc = self._atspi_proc
                 end = kwargs.get("deadline")
-                if isinstance(end, bool) or not isinstance(end, (int, float)):
+                if not valid_deadline(end):
                     return {"ok": True, "result": False}
                 timeout_s = min(timeout_s, end - time.monotonic())
-                if proc is None or self._late_atspi_reply is not None or timeout_s <= 0:
-                    return {"ok": True, "result": False}
+                if timeout_s <= 0:
+                    return {"ok": True, "result": False, "reason": "deadline_expired"}
+                if proc is None or self._late_atspi_reply is not None:
+                    return {"ok": True, "result": False, "reason": "window_query_failed"}
                 try:
                     return self._atspi_exchange(proc, line, None, timeout_s)
                 except TimeoutError:
                     self._late_atspi_reply = proc
-                    return {"ok": True, "result": False}
+                    return {"ok": True, "result": False, "reason": "deadline_expired"}
             attempts = 2 if retry else 1
             for attempt in range(attempts):
                 if attempt > 0:
@@ -1029,7 +1036,7 @@ class AutomationEngine:
         request = request.copy()
         if "guard_deadline" in request:
             end = request.pop("guard_deadline")
-            if isinstance(end, bool) or not isinstance(end, (int, float)):
+            if not valid_deadline(end):
                 return {"ok": False, "error": "Invalid window guard deadline"}
             timeout = min(timeout, end - time.monotonic())
             if timeout <= 0:
@@ -1592,7 +1599,7 @@ class AutomationEngine:
             self._require_control()
         except RuntimeError:
             return {"dispatch": "rejected", "reason": "control_unavailable"}
-        if type(fields["deadline"]) not in (int, float):
+        if not valid_deadline(fields["deadline"]):
             return {"dispatch": "rejected", "reason": "deadline_expired"}
         seconds = min(15, fields["deadline"] - time.monotonic())
         if seconds <= 0:
@@ -1731,6 +1738,8 @@ class AutomationEngine:
     def _prepare_activation(
         self, target: str, deadline: float, expected: list[str | None] | None = None
     ) -> bool:
+        if not valid_deadline(deadline):
+            return False
         # A missing accessibility bus must not prevent ordinary window activation.
         timeout = min(2.0, deadline - time.monotonic())
         if timeout <= 0:
@@ -1750,6 +1759,8 @@ class AutomationEngine:
         return False
 
     def _confirm_activation(self, target: str, result: dict[str, Any], deadline: float) -> None:
+        if not valid_deadline(deadline):
+            return
         timeout = min(2.0, deadline - time.monotonic())
         if timeout > 0 and result.get("transitioned") is True and "activated_at" in result:
             with contextlib.suppress(RuntimeError):
@@ -1768,7 +1779,7 @@ class AutomationEngine:
         except RuntimeError:
             return {"dispatch": "refused"}
         target, deadline = fields["window_id"], fields["deadline"]
-        if type(deadline) not in (int, float):
+        if not valid_deadline(deadline):
             return {"dispatch": "refused"}
         prepared = self._prepare_activation(target, deadline, fields["expected"])
         if time.monotonic() >= deadline:
@@ -2340,26 +2351,47 @@ class AutomationEngine:
 
     def _paste_guard(self, window_id: str, workspace: str, ref: str, end: float) -> bool:
         """Use only the worker that completed the full pre-Ctrl scan."""
-        if type(end) not in (int, float):
-            return False
+        return self._paste_guard_failure(window_id, workspace, ref, end) is None
+
+    def _paste_guard_failure(
+        self, window_id: str, workspace: str, ref: str, end: float
+    ) -> str | None:
+        if not valid_deadline(end):
+            return "deadline_expired"
         remaining = end - time.monotonic()
         if remaining <= 0:
-            return False
-        reply = self._run_atspi(
-            "paste_guard",
-            retry=False,
-            timeout_s=remaining,
-            deadline=end,
-            window_id=window_id,
-            workspace=workspace,
-            ref=ref,
-        )
-        return self._atspi_result(reply) is True
+            return "deadline_expired"
+        try:
+            reply = self._run_atspi(
+                "paste_guard",
+                retry=False,
+                timeout_s=remaining,
+                deadline=end,
+                window_id=window_id,
+                workspace=workspace,
+                ref=ref,
+            )
+            if time.monotonic() >= end:
+                return "deadline_expired"
+            if self._atspi_result(reply) is True:
+                return None
+            detail = reply.get("reason")
+            if detail in ("deadline_expired", "window_query_failed", "window_not_focused"):
+                return detail
+        except (TimeoutError, _AtspiTimeoutError):
+            return "deadline_expired"
+        except Exception:
+            return "window_query_failed"
+        return "focus_changed"
 
-    def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
+    def _paste_key(self, fields: dict[str, Any]) -> dict[str, Any]:
+        trace = PasteDiagnostics()
+        return trace.finish(self._paste_stages(fields, trace))
+
+    def _paste_stages(self, fields: dict[str, Any], trace: PasteDiagnostics) -> dict[str, Any]:
         chord = fields["keys"]
         deadline = fields["deadline"]
-        if type(deadline) not in (int, float):
+        if not valid_deadline(deadline):
             return {"dispatch": "rejected", "reason": "deadline_expired"}
 
         reason = "input_unavailable"
@@ -2378,10 +2410,10 @@ class AutomationEngine:
             )
 
         expected: str | None = None
-        verified = False
+        observed: str | None = None
 
         def focus_ref(ref: str | None, *, after: bool = False) -> str | None:
-            nonlocal reason, expected, verified
+            nonlocal reason, expected, observed
             seconds = deadline - time.monotonic()
             if seconds <= 0:
                 reason = "deadline_expired"
@@ -2409,7 +2441,7 @@ class AutomationEngine:
             digest = reply.get("text_digest")
             if after:
                 # The last check, after release, decides the receipt.
-                verified = isinstance(expected, str) and bool(expected) and digest == expected
+                observed = digest
             else:
                 expected = digest
             # Never propagate free-form worker data to the log or gateway.
@@ -2425,9 +2457,10 @@ class AutomationEngine:
             inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
             if time.monotonic() >= deadline:
                 return {"dispatch": "rejected", "reason": "deadline_expired"}
-            if not window_is_focused():
-                return {"dispatch": "rejected", "reason": reason}
-            ref = focus_ref(fields.get("ref"))
+            with trace.measure("bind"):
+                if not window_is_focused():
+                    return {"dispatch": "rejected", "reason": reason}
+                ref = focus_ref(fields.get("ref"))
             if not ref:
                 return {"dispatch": "rejected", "reason": reason}
             reason = "session_unavailable"
@@ -2435,8 +2468,13 @@ class AutomationEngine:
 
             def held_guard(end: float) -> bool:
                 nonlocal reason
-                reason = "focus_changed"
-                return self._paste_guard(fields["window_id"], fields["workspace"], ref, end)
+                failure = self._paste_guard_failure(
+                    fields["window_id"], fields["workspace"], ref, end
+                )
+                if failure is not None:
+                    reason = failure
+                    return False
+                return True
 
             def target_unchanged(*, after: bool = False) -> bool:
                 try:
@@ -2455,13 +2493,21 @@ class AutomationEngine:
                 target_unchanged,
                 after_transfer=lambda: target_unchanged(after=True),
                 held_guard=held_guard,
+                diagnostics=trace,
             )
+        except PasteCleanupError:
+            return {"dispatch": "unknown", "subreason": "key_release"}
         except Exception:
-            return {"dispatch": "unknown"}
-        if receipt.get("dispatch") == "confirmed" and not verified:
-            return {"dispatch": "uncertain"}
+            return {"dispatch": "unknown", "subreason": "backend_unknown"}
+        if receipt.get("dispatch") == "confirmed":
+            if not isinstance(expected, str) or not expected:
+                return trace.uncertain("expected_missing")
+            if not isinstance(observed, str) or not observed:
+                return trace.uncertain("observed_missing")
+            if observed != expected:
+                return trace.uncertain("digest_mismatch")
         if receipt.get("reason") == "target_changed":
-            receipt["reason"] = reason
+            receipt["reason"] = receipt["subreason"] = reason
         return receipt
 
     def keyboard_press(self, keys: KeyChord, capture: Capture | None = None) -> KeyboardPressResult:

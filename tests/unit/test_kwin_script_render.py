@@ -89,7 +89,7 @@ def scripts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         [record for record, _ in KIND_RECORDS] + [_record("{closing}", normal=True, deleted=True)]
     )
 
-    def _run(js_source: str, timeout: float = 5.0) -> str:
+    def _run(js_source: str, timeout: float = 5.0, **kwargs) -> str:
         del timeout
         sent.append(js_source)
         return payload
@@ -147,7 +147,7 @@ def test_kind_mapping_and_x11_transients(scripts: list[str]) -> None:
 @pytest.mark.qa("QA-WIN-010")
 def test_zero_sized_windows_are_clamped_to_one_pixel(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = json.dumps([_record("{mapping}", normal=True, frame=[5, 5, 0, -3])])
-    monkeypatch.setattr(geometry, "run_kwin_script", lambda _js, timeout=5.0: payload)
+    monkeypatch.setattr(geometry, "run_kwin_script", lambda _js, timeout=5.0, **kwargs: payload)
 
     (window,) = _reported()
 
@@ -169,7 +169,7 @@ def test_window_snapshot_reads_desktop_active_and_transient_in_one_script(
 ) -> None:
     calls = []
 
-    def report(script: str) -> str:
+    def report(script: str, **kwargs) -> str:
         calls.append(script)
         return json.dumps(
             {

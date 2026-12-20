@@ -1,6 +1,7 @@
 """Deadlines across the gateway, worker and input device."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -90,7 +91,8 @@ def test_worker_reads_one_complete_snapshot_with_remaining_budget(monkeypatch, d
     calls = []
     monkeypatch.setattr(core.time, "monotonic", lambda: 0.875)
 
-    def report(script, timeout):
+    def report(script, timeout, *, read_only):
+        assert read_only
         calls.append(timeout)
         assert all(name in script for name in ("currentDesktop", "activeWindow", "windowList"))
         return json.dumps(
@@ -135,3 +137,23 @@ def test_boolean_deadline_cannot_touch_input(monkeypatch, stage):
     else:
         reply = backend.guarded_paste_key("ctrl+v", True, lambda: True)
     assert reply["dispatch"] == "rejected"
+
+
+@pytest.mark.parametrize("end", [True, float("nan"), float("inf"), -float("inf")])
+def test_internal_deadline_consumers_reject_invalid_values_before_io(monkeypatch, end):
+    from kwin_mcp import accessibility, clipboard
+
+    engine = core.AutomationEngine()
+    monkeypatch.setattr(engine, "_run_atspi", lambda *a, **kw: pytest.fail("worker"))
+    assert not engine._prepare_activation("target", end)
+    engine._confirm_activation("target", {"transitioned": True, "activated_at": 1}, end)
+    with pytest.raises(TimeoutError):
+        engine._atspi_read(Mock(), end, None)
+    with pytest.raises(ValueError, match="deadline"):
+        accessibility._WalkLimits(deadline=end)
+    with pytest.raises(clipboard._AbortError, match="deadline"):
+        object.__new__(clipboard._ClipboardHelper)._pump(end)
+    helper = object.__new__(inputs._ClipboardHelper)
+    assert not helper.send(b"", end)
+    assert not helper.owns_selection(end)
+    assert helper._read_line(end) is None

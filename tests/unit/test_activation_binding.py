@@ -314,7 +314,8 @@ def test_focus_change_rejects_before_v_or_is_uncertain_without_replay(
         assert reply["dispatch"] == "rejected"
         assert keys == [(ctrl, 1), (ctrl, 0)]
     else:
-        assert reply == {"dispatch": "uncertain"}
+        assert reply["dispatch"] == "uncertain"
+        assert reply["subreason"] == ("final_focus" if phase == "release" else "post_focus")
         assert keys == [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
 
 
@@ -1048,7 +1049,15 @@ def test_bound_field_readback_and_dropdown(chrome, monkeypatch, case):
             "mid_scan_dropdown",
             "atspi_dropdown",
         }
-        assert reply == {"dispatch": "confirmed" if verified else "uncertain"}
+        assert reply["dispatch"] == ("confirmed" if verified else "uncertain")
+        if verified:
+            assert "subreason" not in reply
+        if case == "unreadable":
+            assert reply["subreason"] == "expected_missing"
+        if case == "late_change":
+            assert reply["subreason"] == "digest_mismatch"
+        if case == "mid_scan_extra_dropdown":
+            assert reply["subreason"] == "post_focus"
 
 
 def test_focus_change_during_pre_key_text_read_refuses(chrome, monkeypatch):

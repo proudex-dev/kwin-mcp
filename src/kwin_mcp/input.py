@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import dbus
 import dbus.bus
@@ -32,6 +32,7 @@ from kwin_mcp import progress
 
 # Protocol constants only; importing the helper module loads no C library.
 from kwin_mcp.clipboard import MAX_COPY_BYTES, READY_BUDGET_S, RELEASE_ROUNDTRIP_S
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.input_fence import SupersededError, key_fence
 from kwin_mcp.models import HeldInput, TypeRoute, count
 
@@ -869,7 +870,7 @@ class EISClient:
         device was removed (or paused) and nothing usable arrived within
         _DEVICE_REPLACEMENT_TIMEOUT of that event.
         """
-        if deadline is not None and type(deadline) not in (int, float):
+        if deadline is not None and not valid_deadline(deadline):
             raise ValueError("Invalid device deadline")
         self._drain_events(0.0)
         while True:
@@ -1202,6 +1203,8 @@ class _ClipboardHelper:
 
     def send(self, data: bytes, deadline: float) -> bool:
         """Write ``data`` to the helper, giving up at ``deadline``."""
+        if not valid_deadline(deadline):
+            return False
         stdin = self._proc.stdin
         if stdin is None:
             return False
@@ -1243,6 +1246,8 @@ class _ClipboardHelper:
             return event
 
     def _read_line(self, deadline: float) -> str | None:
+        if not valid_deadline(deadline):
+            return None
         stdout = self._proc.stdout
         if stdout is None:
             return None
@@ -1296,6 +1301,8 @@ class _ClipboardHelper:
         return event == "RELEASED" if require_owned else settled
 
     def owns_selection(self, deadline: float) -> bool:
+        if not valid_deadline(deadline):
+            return False
         deadline = min(deadline, time.monotonic() + _CLIPBOARD_ARM_TIMEOUT)
         if not self.send(b"CHECK\n", deadline):
             return False
@@ -1320,6 +1327,38 @@ _FINGER_SPACING = 20
 def finger_offsets(fingers: int) -> list[float]:
     """Vertical offset of each multi-finger swipe contact from the group centre."""
     return [(f - (fingers - 1) / 2.0) * _FINGER_SPACING for f in range(fingers)]
+
+
+class PasteCleanupError(RuntimeError):
+    """A modifier could not be released before dispatch."""
+
+
+class PasteDiagnostics:
+    """One monotonic clock per paste. Omit stages that were never entered."""
+
+    def __init__(self) -> None:
+        self.start = time.monotonic()
+        self.timings: dict[str, int] = {}
+
+    @contextlib.contextmanager
+    def measure(self, stage: str):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            self.timings[stage] = round((time.monotonic() - start) * 1000)
+
+    def finish(self, result: dict[str, Any]) -> dict[str, Any]:
+        self.timings["total"] = round((time.monotonic() - self.start) * 1000)
+        if result["dispatch"] != "confirmed":
+            result.setdefault("subreason", result.get("reason", "backend_unknown"))
+        return {**result, "timings_ms": self.timings}
+
+    def reject(self, reason: str) -> dict[str, Any]:
+        return self.finish({"dispatch": "rejected", "reason": reason})
+
+    def uncertain(self, stage: str) -> dict[str, Any]:
+        return self.finish({"dispatch": "uncertain", "subreason": stage})
 
 
 class InputBackend:
@@ -1856,14 +1895,18 @@ class InputBackend:
         owns_selection: Callable[[float], bool] | None = None,
         before_paste: Callable[[], None] | None = None,
         held_guard: Callable[[float], bool] | None = None,
-    ) -> dict[str, str]:
+        diagnostics: PasteDiagnostics | None = None,
+    ) -> dict[str, Any]:
         """Reject before the paste key if its guards or budget no longer hold."""
-        if type(deadline) not in (int, float):
-            return {"dispatch": "rejected", "reason": "invalid_paste_request"}
+        trace = diagnostics or PasteDiagnostics()
+        if not valid_deadline(deadline):
+            return trace.reject("invalid_paste_request")
         *modifiers, keycode = chord_keycodes(key)
         pressed: list[int] = []
         dispatched = False
-        result = {"dispatch": "confirmed"}
+        failure = None
+        ctrl_down = None
+        attempt = None
         end = deadline
         try:
             for code in (*modifiers, keycode):
@@ -1874,38 +1917,44 @@ class InputBackend:
                 )
                 with key_fence():
                     if time.monotonic() >= end:
-                        return {"dispatch": "rejected", "reason": "deadline_expired"}
+                        return trace.reject("deadline_expired")
                 if code == keycode and owns_selection is not None and not owns_selection(end):
-                    return {"dispatch": "rejected", "reason": "selection_not_owned"}
+                    return trace.reject("selection_not_owned")
                 if pressed and held_guard is not None:
                     # Ctrl+Shift+V shares one budget and one final check.
                     if code == keycode and not held_guard(end):
-                        return {"dispatch": "rejected", "reason": "target_changed"}
-                elif not target_unchanged():
-                    return {"dispatch": "rejected", "reason": "target_changed"}
+                        return trace.reject("target_changed")
+                else:
+                    with trace.measure("pre_ctrl"):
+                        if not target_unchanged():
+                            return trace.reject("target_changed")
                 with key_fence():
                     now = time.monotonic()
                     if now >= end:
-                        return {"dispatch": "rejected", "reason": "deadline_expired"}
+                        return trace.reject("deadline_expired")
                     if not pressed and modifiers:
+                        ctrl_down = now
                         end = min(deadline, now + _PASTE_MODIFIER_TIMEOUT)
                     if code == keycode and before_paste is not None:
                         before_paste()
-                        if time.monotonic() >= end:
-                            return {"dispatch": "rejected", "reason": "deadline_expired"}
+                        now = time.monotonic()
+                        if now >= end:
+                            return trace.reject("deadline_expired")
+                    if code == keycode:
+                        attempt = now
                     pressed.append(code)
                     dispatched = code == keycode
                     self._client._emit_key(device, code, _PRESSED)
                 if not dispatched:
                     time.sleep(0.01)
         except SupersededError:
-            return {"dispatch": "superseded"}
+            return trace.finish({"dispatch": "superseded", "subreason": "input_superseded"})
         except Exception:
-            result = (
-                {"dispatch": "uncertain"}
-                if dispatched
-                else {"dispatch": "rejected", "reason": "key_guard_failed"}
-            )
+            if not dispatched:
+                return trace.reject(
+                    "deadline_expired" if time.monotonic() >= end else "key_guard_failed"
+                )
+            failure = "emit"
         finally:
             release_failed = False
             for code in reversed(pressed):
@@ -1915,11 +1964,15 @@ class InputBackend:
                     release_failed = True
             if release_failed:
                 if not dispatched:
-                    raise RuntimeError("Paste chord cleanup failed")
-                result = {"dispatch": "uncertain"}
-        return (
-            result if time.monotonic() < deadline or not dispatched else {"dispatch": "uncertain"}
-        )
+                    raise PasteCleanupError("Paste chord cleanup failed")
+                failure = "key_release"
+        if ctrl_down is not None and attempt is not None:
+            trace.timings["ctrl_to_v"] = round((attempt - ctrl_down) * 1000)
+        if failure:
+            return trace.uncertain(failure)
+        if time.monotonic() >= deadline:
+            return trace.uncertain("deadline")
+        return trace.finish({"dispatch": "confirmed"})
 
     def paste_offer(
         self,
@@ -1930,30 +1983,32 @@ class InputBackend:
         target_unchanged: Callable[[], bool],
         after_transfer: Callable[[], bool] | None = None,
         held_guard: Callable[[float], bool] | None = None,
-    ) -> dict[str, str]:
+        diagnostics: PasteDiagnostics | None = None,
+    ) -> dict[str, Any]:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
-        if type(deadline) not in (int, float):
-            return {"dispatch": "rejected", "reason": "invalid_paste_request"}
+        trace = diagnostics or PasteDiagnostics()
+        if not valid_deadline(deadline):
+            return trace.reject("invalid_paste_request")
         try:
             payload = text.encode()
         except UnicodeError:
-            return {"dispatch": "rejected", "reason": "invalid_text"}
+            return trace.reject("invalid_text")
         if time.monotonic() >= deadline:
-            return {"dispatch": "rejected", "reason": "deadline_expired"}
+            return trace.reject("deadline_expired")
         if len(payload) > MAX_COPY_BYTES:
-            return {"dispatch": "rejected", "reason": "text_too_large"}
+            return trace.reject("text_too_large")
         try:
             helper = _ClipboardHelper(env)
         except OSError:
-            return {"dispatch": "rejected", "reason": "clipboard_helper_unavailable"}
+            return trace.reject("clipboard_helper_unavailable")
         try:
             ready = min(deadline, time.monotonic() + _CLIPBOARD_READY_TIMEOUT)
             if not helper.send(b"COPY %d\n" % len(payload) + payload, ready):
-                return {"dispatch": "rejected", "reason": "clipboard_send_failed"}
+                return trace.reject("clipboard_send_failed")
             if helper.next_event(ready - time.monotonic()) != "READY":
-                return {"dispatch": "rejected", "reason": "clipboard_not_ready"}
+                return trace.reject("clipboard_not_ready")
             if not helper.owns_selection(deadline):
-                return {"dispatch": "rejected", "reason": "selection_not_owned"}
+                return trace.reject("selection_not_owned")
 
             dispatched_ns = 0
 
@@ -1968,26 +2023,41 @@ class InputBackend:
                 helper.owns_selection,
                 before_paste=mark_dispatch,
                 held_guard=held_guard,
+                diagnostics=trace,
             )
             if dispatch["dispatch"] != "confirmed":
                 return dispatch
+            stage = "watch"
             try:
-                transfer_deadline = min(deadline, time.monotonic() + _CLIPBOARD_TRANSFER_TIMEOUT)
-                if not helper.send(b"WATCH %d\n" % dispatched_ns, transfer_deadline):
-                    return {"dispatch": "uncertain"}
-                if helper.next_event(transfer_deadline - time.monotonic()) != "TRANSFERRED":
-                    return {"dispatch": "uncertain"}
+                with trace.measure("watch_transfer"):
+                    transfer_deadline = min(
+                        deadline, time.monotonic() + _CLIPBOARD_TRANSFER_TIMEOUT
+                    )
+                    if not helper.send(b"WATCH %d\n" % dispatched_ns, transfer_deadline):
+                        return trace.uncertain(stage)
+                    stage = "transfer"
+                    if helper.next_event(transfer_deadline - time.monotonic()) != "TRANSFERRED":
+                        return trace.uncertain(stage)
                 check = after_transfer or target_unchanged
-                if not check() or not helper.release(require_owned=True, reap=True):
-                    return {"dispatch": "uncertain"}
-                if not check():
-                    return {"dispatch": "uncertain"}
+                stage = "post_focus"
+                with trace.measure(stage):
+                    if not check():
+                        return trace.uncertain(stage)
+                stage = "release"
+                with trace.measure(stage):
+                    if not helper.release(require_owned=True, reap=True):
+                        return trace.uncertain(stage)
+                stage = "final_focus"
+                with trace.measure("final_readback"):
+                    if not check():
+                        return trace.uncertain(stage)
+                stage = "deadline"
                 with key_fence():
                     if time.monotonic() >= deadline:
-                        return {"dispatch": "uncertain"}
+                        return trace.uncertain(stage)
             except Exception:
-                return {"dispatch": "uncertain"}
-            return {"dispatch": "confirmed"}
+                return trace.uncertain(stage)
+            return trace.finish({"dispatch": "confirmed"})
         finally:
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 helper.release(reap=True)

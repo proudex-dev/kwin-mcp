@@ -633,3 +633,25 @@ def test_single_worker_snapshot_under_ctrl(ordinary, monkeypatch, deadline):
     assert held, reply
     assert snapshots == [(1, deadline, 100.885)]
     assert len(keys) == 4
+
+
+@pytest.mark.parametrize(
+    "failure", ["deadline_expired", "window_query_failed", "window_not_focused", "focus_changed"]
+)
+def test_ctrl_snapshot_refusal_is_specific(ordinary, monkeypatch, failure):
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: clock.now)
+
+    def snapshot(end):
+        if failure == "deadline_expired":
+            clock.now = end
+        if failure == "window_query_failed":
+            raise RuntimeError("private")
+        if failure == "focus_changed":
+            ordinary.field.states.clear()
+        return "desk", "other" if failure == "window_not_focused" else "target", ordinary.windows
+
+    reply, keys = run_paste(ordinary, monkeypatch, "ctrl", lambda _: None, snapshot=snapshot)
+    assert reply["dispatch"] == "rejected" and reply["reason"] == failure
+    ctrl, _ = inputs.chord_keycodes("ctrl+v")
+    assert keys == [(ctrl, 1), (ctrl, 0)]

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import select
@@ -41,6 +42,8 @@ import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
+
+from kwin_mcp.deadline import valid_deadline
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -605,7 +608,11 @@ def script_owner(env: dict[str, str]) -> Iterator[_ScriptOwner]:
 
 
 def run_kwin_script(
-    js_source: str, timeout: float = 5.0, *, received_at: list[float] | None = None
+    js_source: str,
+    timeout: float = 5.0,
+    *,
+    received_at: list[float] | None = None,
+    read_only: bool = False,
 ) -> str:
     """Run a KWin script and return the payload it reports back over D-Bus.
 
@@ -622,6 +629,8 @@ def run_kwin_script(
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
 
+    if not valid_deadline(timeout):
+        raise ValueError("Invalid script timeout")
     deadline = time.monotonic() + timeout
 
     def remaining() -> float:
@@ -662,6 +671,8 @@ def run_kwin_script(
             bus.get_object("org.kde.KWin", "/Scripting", introspect=False), "org.kde.kwin.Scripting"
         )
 
+        completed_read = False
+
         def unload() -> None:
             # Even a timed-out load may have reached KWin. Allow cleanup after
             # expiry, independently of the gateway's hard IPC cutoff.
@@ -670,8 +681,13 @@ def run_kwin_script(
                     str(script_path), timeout=max(0.05, deadline - time.monotonic())
                 )
             except Exception:
-                _unload_orphan(address, script_path)
-                raise
+                logging.getLogger(__name__).warning("KWin script unload failed")
+                try:
+                    _unload_orphan(address, script_path)
+                except Exception:
+                    logging.getLogger(__name__).warning("KWin script fallback unload failed")
+                if not completed_read:
+                    raise
 
         stack.callback(unload)
         scripting.loadScript(str(script_path), timeout=remaining())
@@ -692,6 +708,7 @@ def run_kwin_script(
                     context.iteration(True)
             finally:
                 timer.destroy()
+        completed_read = read_only and bool(received)
     del bus_name
     if not received:
         msg = f"KWin did not answer the script within {timeout:.0f}s"
@@ -706,7 +723,7 @@ def collect_windows(timeout: float = 5.0) -> list[KWinWindow]:
     mapper needs the full list to prove that an AT-SPI top-level matches
     exactly one compositor window.
     """
-    return _parse_windows(run_kwin_script(_SCRIPT_TEMPLATE, timeout))
+    return _parse_windows(run_kwin_script(_SCRIPT_TEMPLATE, timeout, read_only=True))
 
 
 def window_kind(window: KWinWindow) -> WindowKind:
@@ -781,18 +798,20 @@ def _snapshot(payload: object) -> tuple[dict[str, object], list[KWinWindow]]:
 
 def paste_snapshot(deadline: float) -> tuple[object, object, list[KWinWindow]]:
     """Preserve even deleted records for the worker's before/after comparison."""
-    if type(deadline) not in (int, float):
+    if not valid_deadline(deadline):
         raise ValueError("Invalid paste deadline")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
-    payload, records = _snapshot(json.loads(run_kwin_script(_WINDOW_SNAPSHOT, remaining)))
+    payload, records = _snapshot(
+        json.loads(run_kwin_script(_WINDOW_SNAPSHOT, remaining, read_only=True))
+    )
     return payload["current"], payload["active"], records
 
 
 def window_snapshot() -> dict[str, object]:
     """Read the current desktop, active id and windows in a single KWin script."""
-    payload, records = _snapshot(json.loads(run_kwin_script(_WINDOW_SNAPSHOT)))
+    payload, records = _snapshot(json.loads(run_kwin_script(_WINDOW_SNAPSHOT, read_only=True)))
     payload["windows"] = [record for record in records if not record["deleted"]]
     return payload
 
@@ -1006,7 +1025,7 @@ def desktops(window_id: str = "", timeout: float = 5.0) -> dict[str, object]:
     None when ``window_id`` is empty or no window (of any kind) has exactly that id.
     """
     script = _render_script(_DESKTOPS_SCRIPT_TEMPLATE, {"window_id": window_id})
-    payload = json.loads(run_kwin_script(script, timeout))
+    payload = json.loads(run_kwin_script(script, timeout, read_only=True))
     if not _valid_desktops(payload):
         msg = f"KWin returned a malformed desktop list: {payload!r}"
         raise RuntimeError(msg)
@@ -1040,7 +1059,7 @@ def set_desktop(
 
 def active_class(timeout: float = 5.0) -> str:
     """Return the active window's resource class, or "" when none is active."""
-    return run_kwin_script(_ACTIVE_CLASS_SCRIPT, timeout)
+    return run_kwin_script(_ACTIVE_CLASS_SCRIPT, timeout, read_only=True)
 
 
 def outputs(timeout: float = 5.0) -> dict[str, object]:
@@ -1050,7 +1069,7 @@ def outputs(timeout: float = 5.0) -> dict[str, object]:
     "virtual": [x, y, w, h] | None}`` with geometry in global logical
     coordinates exactly as KWin reports them (qreal, not rounded).
     """
-    payload = json.loads(run_kwin_script(_OUTPUTS_SCRIPT, timeout))
+    payload = json.loads(run_kwin_script(_OUTPUTS_SCRIPT, timeout, read_only=True))
     if not isinstance(payload, dict) or not isinstance(payload.get("screens"), list):
         msg = f"KWin returned a malformed output list: {payload!r}"
         raise RuntimeError(msg)
@@ -1077,7 +1096,7 @@ def _dispatch(request: Mapping[str, object]) -> object:
         return window_snapshot()
     if op == "activate_cas":
         deadline = request["deadline"]
-        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        if not valid_deadline(deadline):
             raise ValueError("Invalid activation deadline")
         remaining = deadline - time.monotonic()
         if remaining <= 0:

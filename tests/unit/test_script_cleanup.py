@@ -13,8 +13,10 @@ import pytest
 from kwin_mcp import core, geometry
 
 
-@pytest.mark.parametrize("fault", ["setup", "load", "start", "timeout", "unload", "success"])
-def test_script_cleanup(monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize(
+    "fault", ["setup", "load", "start", "timeout", "unload", "read_unload", "both", "success"]
+)
+def test_script_cleanup(monkeypatch, tmp_path, fault, caplog):
     from kwin_mcp.accessibility import GLib
 
     context = SimpleNamespace(iteration=lambda _: False)
@@ -57,15 +59,20 @@ def test_script_cleanup(monkeypatch, tmp_path, fault):
         interface.side_effect = RuntimeError
     fallback = Mock()
     monkeypatch.setattr(geometry, "_unload_orphan", fallback)
-    if fault == "unload":
+    if fault == "both":
+        fallback.side_effect = RuntimeError("private")
+    if fault in {"unload", "read_unload", "both"}:
         script.unloadScript.side_effect = RuntimeError
-    if fault == "success":
+    if fault in {"read_unload", "both"}:
+        assert geometry.run_kwin_script("fixture", 0.125, read_only=True) == "ok"
+        assert "unload failed" in caplog.text and "private" not in caplog.text
+    elif fault == "success":
         assert geometry.run_kwin_script("fixture", 0.125) == "ok"
     else:
         with pytest.raises((TimeoutError, RuntimeError)):
             geometry.run_kwin_script("fixture", 0.125)
     remove.assert_called_once()
-    assert fallback.call_count == int(fault == "unload")
+    assert fallback.call_count == int(fault in {"unload", "read_unload", "both"})
     if fault != "setup":
         script.unloadScript.assert_called_once()
         assert script.unloadScript.call_args.args == script.loadScript.call_args.args
