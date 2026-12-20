@@ -156,7 +156,11 @@ def test_large_tree_keeps_a_finite_full_walk(browser, monkeypatch, seconds_per_n
 
     monkeypatch.setattr(Node, "get_state_set", delayed)
     monkeypatch.setattr(accessibility.time, "monotonic", lambda: now)
-    assert bool(paste_focus(TARGET)) is expected
+    ref = paste_focus(TARGET)
+    assert bool(ref) is expected
+    if ref:
+        assert paste_focus({**TARGET, "ref": ref}) == ref
+        assert paste_focus({**TARGET, "ref": ref, "deadline": now + 2}) is None
 
 
 @pytest.mark.parametrize(

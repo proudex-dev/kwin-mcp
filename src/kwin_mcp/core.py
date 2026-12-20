@@ -2327,7 +2327,7 @@ class AutomationEngine:
                 reply = self._run_atspi(
                     "paste_focus",
                     retry=False,
-                    timeout_s=min(PASTE_WALK_S + 1 if ref is None else 2, seconds),
+                    timeout_s=min(PASTE_WALK_S + 1, seconds),
                     deadline=deadline,
                     window_id=fields["window_id"],
                     ref=ref,

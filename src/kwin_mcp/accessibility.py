@@ -688,7 +688,11 @@ class _Resolved:
 
 
 def _resolve_refs(
-    refs: list[str], *, read_text: bool = True, paste_window: str | None = None
+    refs: list[str],
+    *,
+    read_text: bool = True,
+    paste_window: str | None = None,
+    limits: _WalkLimits | None = None,
 ) -> list[_Resolved]:
     """Re-read every ref's element with its live rect and window mapping.
 
@@ -711,7 +715,11 @@ def _resolve_refs(
         if record is None:
             try:
                 pids, mappings, toplevels = _resolve_app(
-                    entry.application, kwin_before, kwin_error, paste_window=paste_window
+                    entry.application,
+                    kwin_before,
+                    kwin_error,
+                    paste_window=paste_window,
+                    limits=limits,
                 )
             except ActivationRefusedError:
                 raise
@@ -1890,15 +1898,12 @@ def _bind_paste_focus(
     app: _AccessibleApp,
     mapping: _WindowMapping,
     frame: Any,
-    limits: _WalkLimits | None,
+    limits: _WalkLimits,
     children: list[Any],
     kwin: list[KWinWindow],
     pids: frozenset[int],
 ) -> None:
     """Only select a field after independent window mapping, also on ref rechecks."""
-    if limits is None:
-        limits = _WalkLimits(time_budget_s=1.5)
-        limits.start()
     assert mapping.window is not None
     window = mapping.window
     target = window["id"]
@@ -2041,6 +2046,7 @@ def _resolve_app(
             if [w["id"] for w in kwin if w["active"]] != [paste_window]:
                 raise ActivationRefusedError("activation_conflict")
             try:
+                assert limits is not None
                 _bind_paste_focus(app, mapping, frame, limits, children, kwin, pids)
             except ActivationRefusedError:
                 raise

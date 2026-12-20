@@ -153,6 +153,8 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
 
     def focus(op, **fields):
         nonlocal first_focus
+        if disturbance == "none":
+            assert fields["timeout_s"] > 8 and not fields["retry"]
         assert op == "paste_focus" and fields["window_id"] == "exact" and fields["ref"] == "e1.1"
         result = "e1.1" if first_focus or disturbance != "field" else None
         first_focus = False
@@ -189,7 +191,7 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     request = {
         "workspace": "desk",
         "window_id": "exact",
-        "deadline": now + (0.005 if disturbance == "deadline" else 2),
+        "deadline": now + (0.005 if disturbance == "deadline" else 20),
         "keys": "ctrl+v",
         "text": "fixture",
         "ref": "e1.1",

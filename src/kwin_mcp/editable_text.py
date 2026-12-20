@@ -64,8 +64,15 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
 
     window_id = request["window_id"]
     ref = request.get("ref")
+    # Scan all candidate frames for competing inputs. Leave IPC headroom
+    # for the stability snapshot and returning a refusal before the caller times out.
+    budget = PASTE_WALK_S
+    if "deadline" in request:
+        budget = min(budget, max(0.0, request["deadline"] - time.monotonic() - 1))
+    limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=budget)
     if ref is not None:
-        resolved = _resolve_refs([ref], read_text=False, paste_window=window_id)[0]
+        limits.start()
+        resolved = _resolve_refs([ref], read_text=False, paste_window=window_id, limits=limits)[0]
         info = resolved.info
         if resolved.entry is None or not info:
             report.reason = "focus_ref_stale"
@@ -76,12 +83,6 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
         else:
             return ref
         return None
-    # Scan all candidate frames for competing inputs. Leave IPC headroom
-    # for the stability snapshot and returning a refusal before the caller times out.
-    budget = PASTE_WALK_S
-    if "deadline" in request:
-        budget = min(budget, max(0.0, request["deadline"] - time.monotonic() - 1))
-    limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=budget)
     try:
         focused = _walk(_Criteria(states=("focused",)), limits, paste_window=window_id)
     except _ScopeUnavailableError:
