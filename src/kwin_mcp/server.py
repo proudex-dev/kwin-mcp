@@ -84,6 +84,7 @@ from kwin_mcp.core import (
     AutomationEngine,
     CloseTarget,
 )
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import MAX_BYTES as EDIT_TEXT_MAX_BYTES
 from kwin_mcp.input import abort_waits
 from kwin_mcp.input_fence import InputFence, SupersededError, key_fence
@@ -1997,8 +1998,7 @@ class KwinServer(MCPServer[dict[str, Any]]):
             and isinstance(expected[0], str)
             and expected[0]
             and (expected[1] is None or (isinstance(expected[1], str) and expected[1]))
-            and isinstance(deadline, (int, float))
-            and not isinstance(deadline, bool)
+            and valid_deadline(deadline)
             and now < deadline <= now + 10
         ):
             return _input_receipt({"dispatch": "refused"})
@@ -2021,7 +2021,7 @@ class KwinServer(MCPServer[dict[str, Any]]):
                 and isinstance(arguments.get("window_id"), str)
                 and arguments.get("mode") in ("inspect", "replace", "insert")
                 and isinstance(arguments.get("focused", False), bool)
-                and type(arguments.get("deadline")) in (int, float)
+                and valid_deadline(arguments.get("deadline"))
                 and arguments["deadline"] <= time.monotonic() + 30
                 and isinstance(text, str)
                 and len(text.encode()) <= EDIT_TEXT_MAX_BYTES
@@ -2052,7 +2052,7 @@ class KwinServer(MCPServer[dict[str, Any]]):
             and 0 < len(arguments["text"]) <= EDIT_TEXT_MAX_BYTES
             and all(ord(char) >= 32 and not 127 <= ord(char) < 160 for char in arguments["text"])
             and isinstance(arguments.get("ref", ""), str)
-            and type(arguments["deadline"]) in (int, float)
+            and valid_deadline(arguments["deadline"])
         ):
             now = time.monotonic()
             if arguments["deadline"] <= now:

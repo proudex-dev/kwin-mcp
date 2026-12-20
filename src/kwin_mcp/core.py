@@ -28,6 +28,7 @@ from typing import Any, Literal
 from xml.etree import ElementTree
 
 from kwin_mcp import progress
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import FOCUS_REASONS, PASTE_WALK_S
 from kwin_mcp.geometry import script_owner, select_one, select_windows, window_from_kwin
 from kwin_mcp.input import (
@@ -763,7 +764,7 @@ class AutomationEngine:
                 # probe, spawn, retry or wait for worker teardown with Ctrl down.
                 proc = self._atspi_proc
                 end = kwargs.get("deadline")
-                if isinstance(end, bool) or not isinstance(end, (int, float)):
+                if not valid_deadline(end):
                     return {"ok": True, "result": False}
                 timeout_s = min(timeout_s, end - time.monotonic())
                 if proc is None or self._late_atspi_reply is not None or timeout_s <= 0:
@@ -1029,7 +1030,7 @@ class AutomationEngine:
         request = request.copy()
         if "guard_deadline" in request:
             end = request.pop("guard_deadline")
-            if isinstance(end, bool) or not isinstance(end, (int, float)):
+            if not valid_deadline(end):
                 return {"ok": False, "error": "Invalid window guard deadline"}
             timeout = min(timeout, end - time.monotonic())
             if timeout <= 0:
@@ -1592,7 +1593,7 @@ class AutomationEngine:
             self._require_control()
         except RuntimeError:
             return {"dispatch": "rejected", "reason": "control_unavailable"}
-        if type(fields["deadline"]) not in (int, float):
+        if not valid_deadline(fields["deadline"]):
             return {"dispatch": "rejected", "reason": "deadline_expired"}
         seconds = min(15, fields["deadline"] - time.monotonic())
         if seconds <= 0:
@@ -1768,7 +1769,7 @@ class AutomationEngine:
         except RuntimeError:
             return {"dispatch": "refused"}
         target, deadline = fields["window_id"], fields["deadline"]
-        if type(deadline) not in (int, float):
+        if not valid_deadline(deadline):
             return {"dispatch": "refused"}
         prepared = self._prepare_activation(target, deadline, fields["expected"])
         if time.monotonic() >= deadline:
@@ -2340,7 +2341,7 @@ class AutomationEngine:
 
     def _paste_guard(self, window_id: str, workspace: str, ref: str, end: float) -> bool:
         """Use only the worker that completed the full pre-Ctrl scan."""
-        if type(end) not in (int, float):
+        if not valid_deadline(end):
             return False
         remaining = end - time.monotonic()
         if remaining <= 0:
@@ -2359,7 +2360,7 @@ class AutomationEngine:
     def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
         chord = fields["keys"]
         deadline = fields["deadline"]
-        if type(deadline) not in (int, float):
+        if not valid_deadline(deadline):
             return {"dispatch": "rejected", "reason": "deadline_expired"}
 
         reason = "input_unavailable"

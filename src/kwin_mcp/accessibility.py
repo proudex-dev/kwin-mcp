@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import gi
 
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import TEXT_INPUT_ROLES
 from kwin_mcp.models import (
     DEFAULT_MAX_NODES,
@@ -1628,6 +1629,8 @@ def _prepare_activation(
         limits = _WalkLimits(time_budget_s=1.0)
         limits.start()
         if deadline is not None:
+            if not valid_deadline(deadline):
+                return False
             limits.deadline = min(limits.deadline, deadline)
         remaining = limits.deadline - time.monotonic()
         if remaining <= 0:
@@ -2058,7 +2061,7 @@ def _bind_paste_focus(
         def guard(deadline: float, workspace: str) -> bool:
             from kwin_mcp.geometry import paste_snapshot
 
-            if not workspace or time.monotonic() >= deadline:
+            if not valid_deadline(deadline) or not workspace or time.monotonic() >= deadline:
                 return False
             current, active, after = paste_snapshot(deadline)
             if (current, active) != (workspace, target) or time.monotonic() >= deadline:
@@ -2638,7 +2641,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         try:
             valid = (
                 pending is not None
-                and type(request.get("deadline")) in (int, float)
+                and valid_deadline(request.get("deadline"))
                 and pending[:2] == (request["window_id"], request["ref"])
                 and pending[2](request["deadline"], request["workspace"])
             )
@@ -2646,7 +2649,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             valid = False
         return {"ok": True, "result": valid}
 
-    if "deadline" in request and type(request["deadline"]) not in (int, float):
+    if "deadline" in request and not valid_deadline(request["deadline"]):
         return {"ok": False, "error": "Invalid deadline"}
 
     if op == "query":

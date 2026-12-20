@@ -488,3 +488,19 @@ def test_shift_paste_shares_one_deadline_through_ownership_and_guard(monkeypatch
     assert reply["dispatch"] == ("rejected" if overrun else "confirmed")
     main = [] if overrun else [(vee, 1), (vee, 0)]
     assert keys == [(ctrl, 1), (shift, 1), *main, (shift, 0), (ctrl, 0)]
+
+
+@pytest.mark.parametrize("end", [False, float("nan"), float("inf"), -float("inf"), 10**400])
+def test_invalid_deadlines_fail_before_paste_io(end):
+    from kwin_mcp import accessibility, geometry
+
+    inp = object.__new__(inputs.InputBackend)
+    engine = AutomationEngine()
+    assert inp.guarded_paste_key("ctrl+v", end, lambda: True)["dispatch"] == "rejected"
+    assert inp.paste_offer("x", {}, "ctrl+v", end, lambda: True)["dispatch"] == "rejected"
+    assert engine._paste_key({"keys": "ctrl+v", "deadline": end})["dispatch"] == "rejected"
+    assert not engine._paste_guard("target", "desk", "ref", end)
+    assert not engine._run_kwin_query({"guard_deadline": end})["ok"]
+    assert not accessibility._handle_request({"op": "paste_focus", "deadline": end})["ok"]
+    with pytest.raises(ValueError):
+        geometry.paste_snapshot(end)

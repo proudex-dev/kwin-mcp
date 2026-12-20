@@ -32,6 +32,7 @@ from kwin_mcp import progress
 
 # Protocol constants only; importing the helper module loads no C library.
 from kwin_mcp.clipboard import MAX_COPY_BYTES, READY_BUDGET_S, RELEASE_ROUNDTRIP_S
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.input_fence import SupersededError, key_fence
 from kwin_mcp.models import HeldInput, TypeRoute, count
 
@@ -869,7 +870,7 @@ class EISClient:
         device was removed (or paused) and nothing usable arrived within
         _DEVICE_REPLACEMENT_TIMEOUT of that event.
         """
-        if deadline is not None and type(deadline) not in (int, float):
+        if deadline is not None and not valid_deadline(deadline):
             raise ValueError("Invalid device deadline")
         self._drain_events(0.0)
         while True:
@@ -1202,6 +1203,8 @@ class _ClipboardHelper:
 
     def send(self, data: bytes, deadline: float) -> bool:
         """Write ``data`` to the helper, giving up at ``deadline``."""
+        if not valid_deadline(deadline):
+            return False
         stdin = self._proc.stdin
         if stdin is None:
             return False
@@ -1243,6 +1246,8 @@ class _ClipboardHelper:
             return event
 
     def _read_line(self, deadline: float) -> str | None:
+        if not valid_deadline(deadline):
+            return None
         stdout = self._proc.stdout
         if stdout is None:
             return None
@@ -1296,6 +1301,8 @@ class _ClipboardHelper:
         return event == "RELEASED" if require_owned else settled
 
     def owns_selection(self, deadline: float) -> bool:
+        if not valid_deadline(deadline):
+            return False
         deadline = min(deadline, time.monotonic() + _CLIPBOARD_ARM_TIMEOUT)
         if not self.send(b"CHECK\n", deadline):
             return False
@@ -1858,7 +1865,7 @@ class InputBackend:
         held_guard: Callable[[float], bool] | None = None,
     ) -> dict[str, str]:
         """Reject before the paste key if its guards or budget no longer hold."""
-        if type(deadline) not in (int, float):
+        if not valid_deadline(deadline):
             return {"dispatch": "rejected", "reason": "invalid_paste_request"}
         *modifiers, keycode = chord_keycodes(key)
         pressed: list[int] = []
@@ -1932,7 +1939,7 @@ class InputBackend:
         held_guard: Callable[[float], bool] | None = None,
     ) -> dict[str, str]:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
-        if type(deadline) not in (int, float):
+        if not valid_deadline(deadline):
             return {"dispatch": "rejected", "reason": "invalid_paste_request"}
         try:
             payload = text.encode()

@@ -42,6 +42,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
+from kwin_mcp.deadline import valid_deadline
+
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
@@ -622,6 +624,8 @@ def run_kwin_script(
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
 
+    if not valid_deadline(timeout):
+        raise ValueError("Invalid script timeout")
     deadline = time.monotonic() + timeout
 
     def remaining() -> float:
@@ -781,7 +785,7 @@ def _snapshot(payload: object) -> tuple[dict[str, object], list[KWinWindow]]:
 
 def paste_snapshot(deadline: float) -> tuple[object, object, list[KWinWindow]]:
     """Preserve even deleted records for the worker's before/after comparison."""
-    if type(deadline) not in (int, float):
+    if not valid_deadline(deadline):
         raise ValueError("Invalid paste deadline")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1077,7 +1081,7 @@ def _dispatch(request: Mapping[str, object]) -> object:
         return window_snapshot()
     if op == "activate_cas":
         deadline = request["deadline"]
-        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        if not valid_deadline(deadline):
             raise ValueError("Invalid activation deadline")
         remaining = deadline - time.monotonic()
         if remaining <= 0:

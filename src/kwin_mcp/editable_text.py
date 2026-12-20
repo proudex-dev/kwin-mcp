@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.paste_activation import ActivationRefusedError
 
 MAX_BYTES = 1024 * 1024
@@ -105,6 +106,8 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
     # for the stability snapshot and returning a refusal before the caller times out.
     budget = PASTE_WALK_S
     if "deadline" in request:
+        if not valid_deadline(request["deadline"]):
+            return None
         budget = min(budget, max(0.0, request["deadline"] - time.monotonic() - 1))
     limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=budget)
     if ref is not None:
@@ -163,7 +166,8 @@ def edit(request: dict[str, Any]) -> dict[str, Any]:
 
     mode, text = request.get("mode"), request.get("text", "")
     if (
-        not isinstance(text, str)
+        ("deadline" in request and not valid_deadline(request["deadline"]))
+        or not isinstance(text, str)
         or len(text.encode()) > MAX_BYTES
         or mode not in {"inspect", "insert", "replace"}
         or any((ord(char) < 32 and char != "\n") or 127 <= ord(char) < 160 for char in text)
