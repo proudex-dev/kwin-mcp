@@ -73,14 +73,21 @@ For every paste, including a uniquely mapped window, the KWin target must
 be active on both snapshots. Exactly one focused input across all candidate
 trees must belong to the independently selected frame. An editable state
 counts on any document or editor. Text, entry, password text, edit bar and
-paragraph roles also count without that state. A focused dialog, popup, menu
-or competing control blocks paste.
+paragraph roles also count without that state. Dialogs, popups, menus and
+lists block paste even when only a child input reports focus.
+
+The worker rechecks the application's AT-SPI top-level set, including for
+unique mappings. A separate popup needs an explicit link to another inactive
+frame through AT-SPI `popup-for` or `subwindow-of`, or a KWin transient
+owner in another background window. Missing or conflicting ownership blocks
+paste. Retained browser popups can therefore cause conservative refusals.
 
 Only the Chrome and Chromium toolkits can retain non-editable `document web`
 focus without competing with the input. The worker still checks their children.
 Every other structural focus counts during preparation and field selection.
-Collection positives can expose conflicts
-early. Even an apparently valid match may omit another input, and an empty
+
+Collection positives can expose conflicts early.
+Even an apparently valid match may omit another input, and an empty
 result may miss the entire focus set. Preparation, binding and each recheck
 before Ctrl and V therefore use a bounded walk before accepting a frame.
 Ordinary queries, actions and explicit-element inspection keep their existing
@@ -92,6 +99,10 @@ correlated stale state and events remain a risk. Before live use, check both
 switch directions with distinct and identical frames, including rapid switches
 and heavy pages. Stop on any mismatched binding. Verify the intended field
 before submission.
+
+Seat keys can reach another field or window if focus changes between the
+last check and delivery. A change detected after V leaves the receipt
+`uncertain`. Check the destination and never automatically replay the paste.
 
 The initial binding scans for exactly one focused input, even if a
 match appears early. It allows up to 20,000 nodes and 8 seconds, reserving
@@ -115,7 +126,7 @@ both its receipt and audit. Codes contain no window titles or pasted data.
   allowlists may report `backend_reason_unavailable` for these codes.
 - `ambiguous_frames` or `focus_unmapped` means the target could not be bound.
 - `focus_not_reported` means a mapped frame had no focused input.
-  `multiple_focused` indicates competing inputs or duplicate matches.
+  `multiple_focused` indicates competing focus or duplicate matches.
   `focus_unreadable` includes an incomplete or truncated focus walk.
 - `walk_truncated` means a time or node limit stopped discovery, even if a
   focused element was found. `atspi_timeout` means the worker did not reply in time.

@@ -263,3 +263,65 @@ def test_only_chromium_web_documents_allow_concurrent_focus(ordinary, monkeypatc
     allowed = toolkit in ("Chrome", "Chromium") and role == "document web"
     assert bool(paste_focus({**TARGET, "ref": ref})) == allowed
     assert bool(paste_focus(TARGET)) == allowed
+
+
+@pytest.mark.parametrize("role", ["popup-menu", "menu", "dialog", "list", "list box", "alert"])
+def test_only_input_focused_below_overlay(ordinary, role):
+    ref = paste_focus(TARGET)
+    assert ref
+    frame = ordinary.frame
+    frame.children[:] = [Node("", role, children=[ordinary.field], parent=frame)]
+    assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("role", ["popup", "menu", "dialog", "list-box", "window", "panel"])
+@pytest.mark.parametrize("states", [["showing"], ["focused"]])
+def test_unattributed_top_level_blocks_paste(ordinary, role, states):
+    ref = paste_focus(TARGET)
+    assert ref
+    app = ordinary.app
+    app.children.append(Node("", role, parent=app, states=states))
+    assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("change", ["top", "ancestor", "owner", "remap"])
+def test_ordinary_mapping_rechecks_overlays_and_top_levels(ordinary, monkeypatch, change):
+    app, frame = ordinary.app, ordinary.frame
+    wrapper = Node("", "panel", children=[ordinary.field], parent=frame)
+    frame.children[:] = [wrapper]
+    other = Node("B", "frame", RECT, parent=app)
+    app.children.append(other)
+    ordinary.windows.append(kwin_window(42, "peer", "B", list(RECT)))
+    rect = (0, 0, 200, 100)
+    dialog = Node("D", "dialog", rect, states=["showing", "focused"], parent=app)
+    app.children.append(dialog)
+    bubble = kwin_window(42, "bubble", "D", list(rect))
+    bubble.update(dialog=True, transient=True, transientFor="peer")
+    ordinary.windows.append(bubble)
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref}) == ref
+
+    def snapshots():
+        yield ordinary.windows, ""
+        if change == "top":
+            app.children.remove(other)
+        elif change == "remap":
+            frame.name, other.name = other.name, frame.name
+        elif change == "ancestor":
+            wrapper.role = "menu"
+        else:
+            bubble["transientFor"] = "target"
+        yield ordinary.windows, ""
+
+    monkeypatch.setattr(accessibility, "_kwin_windows", iter(snapshots()).__next__)
+    assert paste_focus({**TARGET, "ref": ref}) is None
+
+
+@pytest.mark.parametrize("owner", ["target", None, "missing"])
+def test_kwin_popup_without_accessible_fails_closed(ordinary, owner):
+    popup = kwin_window(42, "popup", "", [0, 0, 200, 100])
+    popup.update(popup=True, transient=True, transientFor=owner)
+    ordinary.windows.append(popup)
+    assert paste_focus(TARGET) is None

@@ -1426,13 +1426,25 @@ def _chromium(app: _AccessibleApp) -> bool:
     return toolkit.casefold() in {"chrome", "chromium"}
 
 
-def _focus_kind(role: str, states: list[str], chromium: bool = False) -> str:
-    """Only Chromium's non-editable web documents have proven local focus."""
+def _normalized_role(role: str) -> str:
     role = role.casefold().replace("-", " ").replace("_", " ").strip()
     if not role or role in {"unknown", "invalid"}:
         raise ActivationRefusedError("focus_unreadable")
-    if {"dialog", "alert", "popup", "menu"}.intersection(role.split()) or role == "pop up":
+    return role
+
+
+def _check_paste_role(role: str) -> str:
+    role = _normalized_role(role)
+    if {"dialog", "alert", "popup", "menu", "list", "listbox"}.intersection(
+        role.split()
+    ) or role == "pop up":
         raise ActivationRefusedError("activation_conflict")
+    return role
+
+
+def _focus_kind(role: str, states: list[str], chromium: bool = False) -> str:
+    """Only Chromium's non-editable web documents have proven local focus."""
+    role = _check_paste_role(role)
     if "editable" in states or role in TEXT_INPUT_ROLES:
         return "input"
     if chromium and role == "document web":
@@ -1478,10 +1490,13 @@ def _focused_descendants(frame: Any, limits: _WalkLimits, chromium: bool) -> lis
     # Chrome can return no matches even for a focused entry. A partial
     # response must not hide another input or a focused dialog either.
     hints = _focus_hints(frame, limits, chromium)
+    path: list[Any] = []
     pending = [(frame, 1)]
     found = []
     while pending:
         node, depth = pending.pop()
+        del path[depth - 1 :]
+        path.append(node)
         if depth > 1:
             if not limits.admit():
                 raise ActivationRefusedError("focus_unreadable")
@@ -1491,6 +1506,13 @@ def _focused_descendants(frame: Any, limits: _WalkLimits, chromium: bool) -> lis
                 hint = (node, depth, kind)
                 if hint in hints:
                     hints.remove(hint)
+                if kind == "input":
+                    # A popup can leave focus solely on its child. Check the
+                    # enumerated path here and the live parent chain at commit.
+                    for ancestor in path[:-1]:
+                        if time.monotonic() >= limits.deadline:
+                            raise ActivationRefusedError("focus_unreadable")
+                        _check_paste_role(ancestor.get_role_name())
                 if kind != "local":
                     found.append((node, depth))
                     if len(found) > 1:
@@ -1763,13 +1785,96 @@ def _active_paste_mapping(
     return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
 
 
+def _popup_owner(top: Any) -> Any | None:
+    """Accept only an explicit, single accessible owner."""
+    owner = None
+    for relation in getattr(top, "get_relation_set", lambda: [])():
+        if relation.get_relation_type().value_nick not in {"popup-for", "subwindow-of"}:
+            continue
+        if relation.get_n_targets() != 1 or owner is not None:
+            raise ActivationRefusedError("activation_conflict")
+        owner = relation.get_target(0)
+        if owner is None:
+            raise ActivationRefusedError("focus_unreadable")
+    return owner
+
+
+def _check_paste_toplevels(
+    children: list[Any],
+    frame: Any,
+    windows: list[KWinWindow],
+    pids: frozenset[int],
+    target: str,
+    deadline: float,
+) -> None:
+    """A transient must have positive evidence tying it to a background frame."""
+    live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
+
+    def transient(w: KWinWindow) -> bool:
+        return bool(w["popup"] or w["dialog"] or w["modal"] or w["transient"] or w["transientFor"])
+
+    background = {
+        w["id"]
+        for w in live
+        if w["id"] != target and w["normal"] and _eligible(w) and not transient(w)
+    }
+    for w in live:
+        if transient(w) and (w["id"] == target or w["transientFor"] not in background):
+            raise ActivationRefusedError("activation_conflict")
+
+    frames = []
+    overlays = []
+    for top in children:
+        if time.monotonic() >= deadline:
+            raise ActivationRefusedError("focus_unreadable")
+        states = _fresh_states(top)
+        role = _normalized_role(top.get_role_name())
+        owner = _popup_owner(top)
+        if top != frame and "active" in states:
+            raise ActivationRefusedError("activation_conflict")
+        rect = _window_rect(top)
+        window, reason, _ = (
+            _match_toplevel(pids, top.get_name() or "", rect, live)
+            if rect is not None
+            else (None, "", None)
+        )
+        if (
+            role in {"frame", "window"}
+            and owner is None
+            and (window is not None or reason == "ambiguous")
+        ):
+            if top != frame:
+                frames.append(top)
+            continue
+        if top == frame:
+            raise ActivationRefusedError("activation_conflict")
+        overlays.append((owner, window))
+
+    for owner, window in overlays:
+        if owner is not None:
+            if owner not in frames:
+                raise ActivationRefusedError("activation_conflict")
+        elif window is None or window["transientFor"] not in background:
+            raise ActivationRefusedError("activation_conflict")
+
+
 def _bind_paste_focus(
-    app: _AccessibleApp, mapping: _WindowMapping, frame: Any, limits: _WalkLimits | None
+    app: _AccessibleApp,
+    mapping: _WindowMapping,
+    frame: Any,
+    limits: _WalkLimits | None,
+    children: list[Any],
+    kwin: list[KWinWindow],
+    pids: frozenset[int],
 ) -> None:
     """Only select a field after independent window mapping, also on ref rechecks."""
     if limits is None:
         limits = _WalkLimits(time_budget_s=1.5)
         limits.start()
+    assert mapping.window is not None
+    window = mapping.window
+    target = window["id"]
+    _check_paste_toplevels(children, frame, kwin, pids, target, limits.deadline)
     chromium = _chromium(app)
     candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
     focused = [
@@ -1786,8 +1891,6 @@ def _bind_paste_focus(
         raise ActivationRefusedError("activation_conflict")
 
     verify_frame = mapping.verify_active
-    assert mapping.window is not None
-    target = mapping.window["id"]
 
     def verify(after: list[KWinWindow]) -> bool:
         try:
@@ -1795,13 +1898,25 @@ def _bind_paste_focus(
                 return False
             node = field_node
             for _ in range(depth - 1):
+                if time.monotonic() >= limits.deadline:
+                    return False
                 node = node.get_parent()
+                _check_paste_role(node.get_role_name())
+            current = _toplevels(app, limits)
+            if current != children or frame.get_parent() != app:
+                return False
+            _check_paste_toplevels(current, frame, after, pids, target, limits.deadline)
+            # Ordinary mappings have no separate frame verifier. Even a
+            # stable list of proxies can change which one matches the target.
+            if verify_frame is None and _candidates(current, pids, window, limits) != [frame]:
+                return False
             states = _fresh_states(field_node)
             return (
                 node == frame
                 and "focused" in states
                 and _focus_kind(field_node.get_role_name(), states, chromium) == "input"
                 and (verify_frame is None or verify_frame(after))
+                and time.monotonic() < limits.deadline
             )
         except Exception:
             return False
@@ -1893,7 +2008,7 @@ def _resolve_app(
             if [w["id"] for w in kwin if w["active"]] != [paste_window]:
                 raise ActivationRefusedError("activation_conflict")
             try:
-                _bind_paste_focus(app, mapping, frame, limits)
+                _bind_paste_focus(app, mapping, frame, limits, children, kwin, pids)
             except ActivationRefusedError:
                 raise
             except Exception:
