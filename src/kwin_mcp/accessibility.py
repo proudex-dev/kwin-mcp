@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import gi
 
+from kwin_mcp.editable_text import TEXT_INPUT_ROLES
 from kwin_mcp.models import (
     DEFAULT_MAX_NODES,
     DEFAULT_TEXT_MAX_CHARS,
@@ -106,6 +107,8 @@ class _WindowMapping:
     offset: tuple[int, int] | None = None
     anchor: tuple[int, int] | None = None
     verify_active: Callable[[list[KWinWindow]], bool] | None = None
+    verify_frame: Callable[[list[Any]], bool] | None = None
+    completion: KWinWindow | None = None
     evidence: Evidence | None = None
     focused: tuple[Any, int] | None = None
 
@@ -131,6 +134,8 @@ _WINDOWS_CHANGED_SETTLE_S = 1.0
 
 # Entries of the ref table; the least recently used ref is evicted beyond it.
 REF_TABLE_CAPACITY = 4096
+# Bound additional peer state reads independently of page size.
+_MAX_PASTE_PEERS = 8
 
 _REF_PATTERN = re.compile(r"e(\d+)\.(\d+)")
 
@@ -244,6 +249,7 @@ class _RefTable:
         self.capacity = capacity
         self._entries: OrderedDict[str, _RefEntry] = OrderedDict()
         self._counter = 0
+        self.paste_guard: tuple[str, str, Callable[[float, str], bool]] | None = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -327,6 +333,10 @@ class _WalkLimits:
     roles: set[str] = field(default_factory=set)
     unreadable: int = 0
     paste_mapping_error: str = ""
+    post_paste_field: Any | None = None
+    arm_paste: bool = False
+    paste_guard: Callable[[float, str], bool] | None = None
+    idle_editors: list[Any] = field(default_factory=list)
 
     def start(self) -> None:
         """Reset the counters and start the clock for a new walk."""
@@ -414,14 +424,14 @@ def _walk(
     scales = _OutputScales()
     desktop = Atspi.get_desktop(0)
     for app in _children(desktop, limits=limits):
+        if scoped and not _owns_window(app, kwin_before, target_pids):
+            continue
         try:
             app_name = app.get_name() or ""
         except Exception:
             limits.unreadable += 1
             continue
         if not criteria.matches_app(app_name):
-            continue
-        if scoped and not _owns_window(app, kwin_before, target_pids):
             continue
         if not limits.admit():
             break
@@ -460,13 +470,13 @@ def _walk(
             continue
         for toplevel, mapping in selected:
             if mapping.focused is not None:
-                # The identical-frame path has already scanned every matching subtree.
+                # Paste mapping has already scanned every matching subtree.
                 node, depth = mapping.focused
                 try:
                     info = _extract_info(node, depth, None)
                 except Exception:
                     raise ActivationRefusedError("focus_unreadable") from None
-                if "focused" not in info.states:
+                if "focused" not in info.states or _focus_kind(info.role, info.states) != "input":
                     raise ActivationRefusedError("focus_changed")
                 entry = _RefEntry(
                     node, info.role, app_name, depth, app, toplevel, evidence=mapping.evidence
@@ -687,7 +697,13 @@ class _Resolved:
 
 
 def _resolve_refs(
-    refs: list[str], *, read_text: bool = True, paste_window: str | None = None
+    refs: list[str],
+    *,
+    read_text: bool = True,
+    paste_window: str | None = None,
+    limits: _WalkLimits | None = None,
+    after_paste: bool = False,
+    observe_paste: Callable[[Any, str], None] | None = None,
 ) -> list[_Resolved]:
     """Re-read every ref's element with its live rect and window mapping.
 
@@ -710,7 +726,11 @@ def _resolve_refs(
         if record is None:
             try:
                 pids, mappings, toplevels = _resolve_app(
-                    entry.application, kwin_before, kwin_error, paste_window=paste_window
+                    entry.application,
+                    kwin_before,
+                    kwin_error,
+                    paste_window=paste_window,
+                    limits=limits,
                 )
             except ActivationRefusedError:
                 raise
@@ -750,12 +770,18 @@ def _resolve_refs(
             results.append(_Resolved(ref, entry, error=error))
             continue
         info.ref, info.app = ref, entry.app
+        if after_paste and limits is not None:
+            limits.post_paste_field = entry.accessible
         mapping = toplevel_mapping(entry)
         if paste_window is not None and (
             entry.evidence != mapping.evidence
             or (mapping.focused is not None and mapping.focused[0] != entry.accessible)
         ):
             raise ActivationRefusedError("focus_changed")
+        if observe_paste is not None and mapping.focused is not None:
+            # Text calls may block or change focus. Keep them inside the
+            # two snapshots, before final activation and ancestry checks.
+            observe_paste(entry.accessible, info.role)
         pending.append((info, mapping))
         results.append(_Resolved(ref, entry, info))
 
@@ -1302,9 +1328,13 @@ def _apply_stability(
         before = {_window_key(window) for window in kwin_before if window["pid"] in owners}
         after = {_window_key(window) for window in kwin_after if window["pid"] in owners}
         for mapping in mappings:
-            if before != after or (
-                mapping.verify_active is not None and not mapping.verify_active(kwin_after)
-            ):
+            valid = mapping.verify_active is None or mapping.verify_active(kwin_after)
+            # Only a post-transfer field check may identify a newly opened
+            # completion. No other addition, removal or geometry change passes.
+            expected = before
+            if mapping.completion is not None:
+                expected = before | {_window_key(mapping.completion)}
+            if not valid or expected != after:
                 mapping.window, mapping.offset, mapping.reason = None, None, "windows-changed"
 
 
@@ -1420,55 +1450,138 @@ def _collection_focus(frame: Any) -> list[Any] | None:
         return None
 
 
-def _focused_descendants(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int]]:
-    """Check focused state and ancestry even when the toolkit searches the tree."""
-    if not limits.admit():
-        raise ActivationRefusedError("walk_truncated")
-    if "focused" in _fresh_states(frame):
-        raise ActivationRefusedError("focus_unreadable")
-    matches = _collection_focus(frame)
-    if time.monotonic() >= limits.deadline:
-        raise ActivationRefusedError("walk_truncated")
-    if matches is not None:
-        if not matches:
-            return []
-        if len(matches) != 1:
-            raise ActivationRefusedError("multiple_focused")
-        node = matches[0]
-        if node == frame or "focused" not in _fresh_states(node):
-            raise ActivationRefusedError("focus_unreadable")
-        depth = 1
-        while node != frame:
-            if not limits.admit():
-                raise ActivationRefusedError("walk_truncated")
-            node = node.get_parent()
-            depth += 1
-            if node is None or depth > 256:
-                raise ActivationRefusedError("focus_unreadable")
-        return [(matches[0], depth)]
+def _chromium(app: _AccessibleApp) -> bool:
+    toolkit = getattr(app, "get_toolkit_name", lambda: "")() or ""
+    return toolkit.casefold() in {"chrome", "chromium"}
 
+
+def _normalized_role(role: str) -> str:
+    role = role.casefold().replace("-", " ").replace("_", " ").strip()
+    if not role or role in {"unknown", "invalid"}:
+        raise ActivationRefusedError("focus_unreadable")
+    return role
+
+
+def _check_paste_role(role: str) -> str:
+    role = _normalized_role(role)
+    if {"dialog", "alert", "popup", "menu", "list", "listbox"}.intersection(
+        role.split()
+    ) or role == "pop up":
+        raise ActivationRefusedError("activation_conflict")
+    return role
+
+
+def _focus_kind(role: str, states: list[str], chromium: bool = False) -> str:
+    """Only Chromium's non-editable web documents have proven local focus."""
+    role = _check_paste_role(role)
+    if "editable" in states or role in TEXT_INPUT_ROLES:
+        return "input"
+    if chromium and role == "document web":
+        return "local"
+    # Even a single non-input focus excludes a frame during preparation.
+    return "other"
+
+
+def _focus_hints(frame: Any, limits: _WalkLimits, chromium: bool) -> list[tuple[Any, int, str]]:
+    """Verified positives can veto a paste early, never prove uniqueness."""
+    matches = _collection_focus(frame) or []
+    if time.monotonic() >= limits.deadline or len(matches) > 2:
+        raise ActivationRefusedError("focus_unreadable")
+    if len(matches) == 2 and matches[0] == matches[1]:
+        raise ActivationRefusedError("multiple_focused")
+    hints = []
+    for match in matches:
+        if match == frame or not limits.admit():
+            raise ActivationRefusedError("focus_unreadable")
+        states = _fresh_states(match)
+        if "focused" not in states:
+            raise ActivationRefusedError("focus_unreadable")
+        kind = _focus_kind(match.get_role_name(), states, chromium)
+        if kind != "local" and any(other != "local" for _, _, other in hints):
+            raise ActivationRefusedError("multiple_focused")
+        node, depth = match, 1
+        while node != frame:
+            if depth >= 256 or not limits.admit():
+                raise ActivationRefusedError("focus_unreadable")
+            node = node.get_parent()
+            if node is None:
+                raise ActivationRefusedError("focus_unreadable")
+            depth += 1
+        hints.append((match, depth, kind))
+    return hints
+
+
+def _check_native_ancestors(
+    ancestors: Sequence[Any], field_node: Any, states: list[str], qt: bool, deadline: float
+) -> None:
+    """Check from just below the target down to the web content boundary."""
+    inline = qt and "editable" in states and field_node.get_role_name() in {"text", "entry"}
+    for ancestor in ancestors:
+        if time.monotonic() >= deadline:
+            raise ActivationRefusedError("focus_unreadable")
+        role = _normalized_role(ancestor.get_role_name())
+        if role == "document web":
+            break
+        if inline and role in {"list", "list item"}:
+            continue
+        _check_paste_role(role)
+
+
+def _focused_descendants(
+    frame: Any, limits: _WalkLimits, chromium: bool, qt: bool = False
+) -> list[tuple[Any, int]]:
+    """Count competing focus even when it cannot itself receive paste."""
+    if not limits.admit() or "focused" in _fresh_states(frame):
+        raise ActivationRefusedError("focus_unreadable")
+
+    # Chrome can return no matches even for a focused entry. A partial
+    # response must not hide another input or a focused dialog either.
+    hints = _focus_hints(frame, limits, chromium)
+    path: list[Any] = []
     pending = [(frame, 1)]
     found = []
     while pending:
         node, depth = pending.pop()
-        if depth > 1 and not limits.admit():
-            raise ActivationRefusedError("walk_truncated")
-        if depth > 1 and "focused" in _fresh_states(node):
-            found.append((node, depth))
-            if len(found) > 1:
-                raise ActivationRefusedError("multiple_focused")
+        del path[depth - 1 :]
+        path.append(node)
+        if depth > 1:
+            if not limits.admit():
+                raise ActivationRefusedError("focus_unreadable")
+            states = _fresh_states(node)
+            # Retain a constant-size veto for conflicting editable peers even
+            # when Collection is empty. Never enumerate descendants under Ctrl.
+            if (
+                limits.arm_paste
+                and "editable" in states
+                and "focused" not in states
+                and len(limits.idle_editors) < _MAX_PASTE_PEERS
+            ):
+                limits.idle_editors.append(node)
+            if "focused" in states:
+                kind = _focus_kind(node.get_role_name(), states, chromium)
+                hint = (node, depth, kind)
+                if hint in hints:
+                    hints.remove(hint)
+                if kind == "input":
+                    # A popup can leave focus solely on its child. Check the
+                    # enumerated path here and the live parent chain at commit.
+                    _check_native_ancestors(path[1:-1], node, states, qt, limits.deadline)
+                if kind != "local":
+                    found.append((node, depth))
+                    if len(found) > 1:
+                        raise ActivationRefusedError("multiple_focused")
         count = node.get_child_count()
-        if count < 0:
+        if count < 0 or count + len(pending) + limits.visited > limits.max_nodes:
             raise ActivationRefusedError("focus_unreadable")
-        if count + len(pending) + limits.visited > limits.max_nodes:
-            raise ActivationRefusedError("walk_truncated")
         for index in range(count):
             if time.monotonic() >= limits.deadline:
-                raise ActivationRefusedError("walk_truncated")
+                raise ActivationRefusedError("focus_unreadable")
             child = node.get_child_at_index(index)
             if child is None:
                 raise ActivationRefusedError("focus_unreadable")
             pending.append((child, depth + 1))
+    if hints or time.monotonic() >= limits.deadline:
+        raise ActivationRefusedError("focus_unreadable")
     return found
 
 
@@ -1564,10 +1677,12 @@ def _prepare_activation(
         if event_only and from_peer:
             _ACTIVATION.switch_required_for = target
             return False
+        chromium = _chromium(app)
         candidates = [
             frame
             for frame in matching
-            if "active" not in _fresh_states(frame) and not _focused_descendants(frame, limits)
+            if "active" not in _fresh_states(frame)
+            and not _focused_descendants(frame, limits, chromium)
         ]
         if event_only and len(candidates) != len(matching):
             _ACTIVATION.switch_required_for = target
@@ -1591,7 +1706,6 @@ def _identical_paste_mapping(
     children: list[Any],
     window: KWinWindow,
     candidates: list[Any],
-    limits: _WalkLimits | None,
 ) -> tuple[int, _WindowMapping]:
     target = window["id"]
 
@@ -1617,7 +1731,7 @@ def _identical_paste_mapping(
     _, _, anchor = _match_toplevel(pids, name, rect, [window])
 
     def check_frames(current: list[Any]) -> None:
-        if current != children or _candidates(current, pids, window) != candidates:
+        if _candidates(current, pids, window) != candidates:
             raise ActivationRefusedError("frame_changed")
         for top in current:
             states = _fresh_states(top)
@@ -1629,35 +1743,11 @@ def _identical_paste_mapping(
             raise ActivationRefusedError("frame_changed")
 
     check_frames(children)
-    if limits is None:
-        limits = _WalkLimits(time_budget_s=1.5)
-        limits.start()
-    focused = [
-        (top, node, depth)
-        for top in candidates
-        for node, depth in _focused_descendants(top, limits)
-    ]
-    if not focused:
-        raise ActivationRefusedError("focus_not_reported")
-    if len(focused) != 1:
-        raise ActivationRefusedError("multiple_focused")
-    owner, field_node, depth = focused[0]
-    if owner != frame:
-        raise ActivationRefusedError("activation_mismatch")
 
-    def verify(after: list[KWinWindow]) -> bool:
+    def verify(current: list[Any]) -> bool:
         try:
-            if [w["id"] for w in after if w["active"]] != [target]:
-                return False
-            check_frames(_toplevels(app))
-            node = field_node
-            for _ in range(depth - 1):
-                node = node.get_parent()
-            return (
-                node == frame
-                and "focused" in _fresh_states(field_node)
-                and current_evidence() == evidence
-            )
+            check_frames(current)
+            return current_evidence() == evidence
         except Exception:
             return False
 
@@ -1666,9 +1756,8 @@ def _identical_paste_mapping(
         "",
         rect,
         anchor=anchor,
-        verify_active=verify,
+        verify_frame=verify,
         evidence=evidence,
-        focused=(field_node, depth),
     )
     return children.index(frame), binding
 
@@ -1679,7 +1768,6 @@ def _active_paste_mapping(
     children: list[_AccessibleTopLevel | None],
     kwin: list[KWinWindow],
     target: str,
-    limits: _WalkLimits | None,
 ) -> tuple[int, _WindowMapping] | None:
     """Disambiguate only a paste into the independently active frame on both buses.
 
@@ -1711,7 +1799,7 @@ def _active_paste_mapping(
         for f in candidates
     ):
         try:
-            return _identical_paste_mapping(app, pids, children, active[0], candidates, limits)
+            return _identical_paste_mapping(app, pids, children, active[0], candidates)
         except ActivationRefusedError:
             raise
         except Exception:
@@ -1729,11 +1817,8 @@ def _active_paste_mapping(
     if window is None or anchor is None:
         return None
 
-    def verify(after: list[KWinWindow]) -> bool:
+    def verify(current: list[Any]) -> bool:
         try:
-            if [w["id"] for w in after if w["active"]] != [target]:
-                return False
-            current = _toplevels(app)
             selected = active_index(current)
             return (
                 selected is not None
@@ -1745,7 +1830,249 @@ def _active_paste_mapping(
             # A disappearing frame invalidates this binding, not the worker generation.
             return False
 
-    return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
+    return index, _WindowMapping(window, "", rect, anchor=anchor, verify_frame=verify)
+
+
+def _popup_owner(top: Any) -> Any | None:
+    """Accept only an explicit, single accessible owner."""
+    owner = None
+    for relation in getattr(top, "get_relation_set", lambda: [])():
+        if relation.get_relation_type().value_nick not in {"popup-for", "subwindow-of"}:
+            continue
+        if relation.get_n_targets() != 1 or owner is not None:
+            raise ActivationRefusedError("activation_conflict")
+        owner = relation.get_target(0)
+        if owner is None:
+            raise ActivationRefusedError("focus_unreadable")
+    return owner
+
+
+def _check_paste_toplevels(
+    children: list[Any],
+    frame: Any,
+    windows: list[KWinWindow],
+    pids: frozenset[int],
+    target: str,
+    limits: _WalkLimits,
+    *,
+    held: bool = False,
+) -> tuple[KWinWindow | None, Any | None]:
+    """Check native overlays and identify any post-transfer completion."""
+    deadline = limits.deadline
+    live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
+
+    def transient(w: KWinWindow) -> bool:
+        return bool(w["popup"] or w["dialog"] or w["modal"] or w["transient"] or w["transientFor"])
+
+    background = {
+        w["id"]
+        for w in live
+        if w["id"] != target and w["normal"] and _eligible(w) and not transient(w)
+    }
+    # Only the post-transfer checks can recognize a new completion popup.
+    field_node = limits.post_paste_field
+    dropdown = None
+    for w in live:
+        if w["id"] == target:
+            if w["popup"]:
+                raise ActivationRefusedError("activation_conflict")
+            continue
+        if transient(w) and w["transientFor"] not in background:
+            if (
+                field_node is None
+                or dropdown is not None
+                or not w["popup"]
+                or w["active"]
+                or w["dialog"]
+                or w["modal"]
+                or w["transientFor"] != target
+            ):
+                raise ActivationRefusedError("activation_conflict")
+            dropdown = w
+
+    completion_top = None
+    frames = []
+    overlays = []
+    for top in children:
+        if time.monotonic() >= deadline:
+            raise ActivationRefusedError("focus_unreadable")
+        states = _fresh_states(top)
+        role = _normalized_role(top.get_role_name())
+        owner = _popup_owner(top)
+        if top != frame and "active" in states:
+            raise ActivationRefusedError("activation_conflict")
+        rect = _window_rect(top)
+        window, reason, _ = (
+            _match_toplevel(pids, top.get_name() or "", rect, live)
+            if rect is not None
+            else (None, "", None)
+        )
+        if (
+            field_node is not None
+            and top != frame
+            and (owner == field_node or (window is not None and window is dropdown))
+        ):
+            if (
+                completion_top is not None
+                or owner != field_node
+                or role not in {"list", "list box", "listbox", "window", "popup"}
+                or reason == "ambiguous"
+                or window is not dropdown
+                or "focused" in states
+                or _focused_descendants(top, limits, chromium=False)
+            ):
+                raise ActivationRefusedError("activation_conflict")
+            completion_top = top
+            continue
+        if (
+            role in {"frame", "window"}
+            and owner is None
+            and (window is not None or reason == "ambiguous")
+        ):
+            if top != frame:
+                frames.append(top)
+            continue
+        if top == frame and role in {"dialog", "file chooser", "alert"}:
+            continue
+        if top != frame and owner is None and window is None and reason != "ambiguous":
+            # Even Chromium document focus vetoes this exception. Showing
+            # alone is unreliable for retained omnibox and toolkit popups.
+            if "focused" in states or (
+                not held and _focused_descendants(top, limits, chromium=False)
+            ):
+                raise ActivationRefusedError("activation_conflict")
+            continue
+        if top == frame:
+            raise ActivationRefusedError("activation_conflict")
+        overlays.append((owner, window))
+
+    # Some completion surfaces have no accessible peer. Require the
+    # field's autocomplete state as well as the KWin parent and readback.
+    if (
+        dropdown is not None
+        and completion_top is None
+        and "supports-autocompletion" not in _fresh_states(field_node)
+    ):
+        raise ActivationRefusedError("activation_conflict")
+
+    for owner, window in overlays:
+        if owner is not None:
+            if owner not in frames:
+                raise ActivationRefusedError("activation_conflict")
+        elif window is None or window["transientFor"] not in background:
+            raise ActivationRefusedError("activation_conflict")
+    return dropdown, completion_top
+
+
+def _bind_paste_focus(
+    app: _AccessibleApp,
+    mapping: _WindowMapping,
+    frame: Any,
+    limits: _WalkLimits,
+    children: list[Any],
+    kwin: list[KWinWindow],
+    pids: frozenset[int],
+) -> None:
+    """Only select a field after independent window mapping, also on ref rechecks."""
+    assert mapping.window is not None
+    window = mapping.window
+    target = window["id"]
+    _check_paste_toplevels(children, frame, kwin, pids, target, limits)
+    qt = (getattr(app, "get_toolkit_name", lambda: "")() or "").casefold() == "qt"
+    chromium = _chromium(app)
+    candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
+    focused = [
+        (top, node, depth)
+        for top in candidates
+        for node, depth in _focused_descendants(top, limits, chromium, qt)
+    ]
+    if not focused:
+        raise ActivationRefusedError("focus_not_reported")
+    if len(focused) != 1:
+        raise ActivationRefusedError("multiple_focused")
+    owner, field_node, depth = focused[0]
+    if owner != frame:
+        raise ActivationRefusedError("activation_conflict")
+
+    verify_frame = mapping.verify_frame
+    if limits.arm_paste:
+        counts = [top.get_child_count() for top in children]
+        original_role = field_node.get_role_name()
+        editable = "editable" in _fresh_states(field_node)
+
+    def verify(
+        after: list[KWinWindow], budget: _WalkLimits = limits, *, held: bool = False
+    ) -> bool:
+        try:
+            if [w["id"] for w in after if w["active"]] != [target]:
+                return False
+            node = field_node
+            ancestors = []
+            for _ in range(depth - 1):
+                if time.monotonic() >= budget.deadline:
+                    return False
+                node = node.get_parent()
+                ancestors.append(node)
+            if node != frame:
+                return False
+            current = _toplevels(app, budget)
+            if frame.get_parent() != app:
+                return False
+            if held:
+                if current != children or [top.get_child_count() for top in children] != counts:
+                    return False
+                if any("focused" in _fresh_states(peer) for peer in limits.idle_editors):
+                    return False
+            mapping.completion, extra = _check_paste_toplevels(
+                current, frame, after, pids, target, budget, held=held
+            )
+            if current != children and (
+                extra is None or [top for top in current if top != extra] != children
+            ):
+                return False
+            # Ordinary mappings have no separate frame verifier. Even a
+            # stable list of proxies can change which one matches the target.
+            if verify_frame is None and _candidates(current, pids, window, budget) != [frame]:
+                return False
+            if verify_frame is not None and not verify_frame(current):
+                return False
+            ancestors.reverse()
+            states = _fresh_states(field_node) if qt else []
+            _check_native_ancestors(ancestors[1:], field_node, states, qt, budget.deadline)
+            role = field_node.get_role_name()
+            final = _fresh_states(field_node)
+            return (
+                "focused" in final
+                and (not held or role == original_role)
+                and (not held or not editable or "editable" in final)
+                and ("editable" not in states or "editable" in final)
+                and _focus_kind(role, final, chromium) == "input"
+                and time.monotonic() < budget.deadline
+            )
+        except Exception:
+            return False
+
+    if limits.arm_paste:
+        baseline = {_window_key(w) for w in kwin if w["pid"] in pids}
+
+        def guard(deadline: float, workspace: str) -> bool:
+            from kwin_mcp.geometry import paste_snapshot
+
+            if not workspace or time.monotonic() >= deadline:
+                return False
+            current, active, after = paste_snapshot(deadline)
+            if (current, active) != (workspace, target) or time.monotonic() >= deadline:
+                return False
+            if _window_pids(app.get_process_id(), after) != pids:
+                return False
+            if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
+                return False
+            return verify(after, _WalkLimits(deadline=deadline), held=True)
+
+        limits.paste_guard = guard
+
+    mapping.focused = field_node, depth
+    mapping.verify_active = verify
 
 
 def _resolve_app(
@@ -1818,11 +2145,25 @@ def _resolve_app(
         # A missing caption match or duplicate claim alone is not a tie to break.
         if paste_window is None or not any(m.reason == "ambiguous" for m in mappings):
             return pids, mappings, children
-        binding = _active_paste_mapping(app, pids, children, kwin, paste_window, limits)
+        binding = _active_paste_mapping(app, pids, children, kwin, paste_window)
         if binding is None:
             return pids, mappings, children
         index, active_mapping = binding
         mappings[index] = active_mapping
+
+    if paste_window is not None:
+        for frame, mapping in zip(children, mappings, strict=True):
+            if mapping.window is None or mapping.window["id"] != paste_window:
+                continue
+            if [w["id"] for w in kwin if w["active"]] != [paste_window]:
+                raise ActivationRefusedError("activation_conflict")
+            try:
+                assert limits is not None
+                _bind_paste_focus(app, mapping, frame, limits, children, kwin, pids)
+            except ActivationRefusedError:
+                raise
+            except Exception:
+                raise ActivationRefusedError("focus_unreadable") from None
 
     for mapping in mappings:
         if mapping.window is not None and mapping.rect is not None and mapping.anchor:
@@ -2291,6 +2632,22 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     fine and the text is meant for the caller as it is.
     """
     op = request.get("op", "")
+    # Only the immediate next worker request can use a completed pre-Ctrl scan.
+    pending, _REFS.paste_guard = _REFS.paste_guard, None
+    if op == "paste_guard":
+        try:
+            valid = (
+                pending is not None
+                and type(request.get("deadline")) in (int, float)
+                and pending[:2] == (request["window_id"], request["ref"])
+                and pending[2](request["deadline"], request["workspace"])
+            )
+        except Exception:
+            valid = False
+        return {"ok": True, "result": valid}
+
+    if "deadline" in request and type(request["deadline"]) not in (int, float):
+        return {"ok": False, "error": "Invalid deadline"}
 
     if op == "query":
         try:
@@ -2334,6 +2691,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         ref = paste_focus(request, diagnostics)
         if ref is None:
             return {"ok": True, "result": None, "reason": diagnostics.reason}
+        if diagnostics.text_digest is not None:
+            return {"ok": True, "result": ref, "text_digest": diagnostics.text_digest}
         return {"ok": True, "result": ref}
 
     if op == "edit_text":

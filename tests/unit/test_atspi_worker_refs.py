@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kwin_mcp.core import AutomationEngine
+from kwin_mcp.paste_guard_probe import measure
 
 if TYPE_CHECKING:
     import pytest
@@ -50,8 +51,9 @@ def test_worker_query_ref_is_shared_with_text_operations(
             Atspi.Text.get_character_count = _text_count
             Atspi.Text.get_text = _text_slice
             Atspi.EditableText.set_text_contents = replace
-            window = kwin_window(1, "fixture-window", "Fixture", [0, 0, 100, 50])
-            geometry.collect_windows = lambda: [window]
+            window = kwin_window(1, "fixture-window", "Fixture", [0, 0, 100, 50], active=True)
+            geometry.collect_windows = lambda *args: [window]
+            geometry.paste_snapshot = lambda end: ("desk", "fixture-window", [window])
             """
         ),
         encoding="utf-8",
@@ -78,8 +80,25 @@ def test_worker_query_ref_is_shared_with_text_operations(
             "native": True,
             "observed": "before",
         }
-        focus = engine._run_atspi("paste_focus", retry=False, timeout_s=5, **target)
+        focus = engine._run_atspi("paste_focus", retry=False, timeout_s=5, insert="x", **target)
         assert engine._atspi_result(focus) == element["ref"]
+        guard = engine._run_atspi(
+            "paste_guard",
+            retry=False,
+            timeout_s=0.3,
+            deadline=time.monotonic() + 0.3,
+            workspace="desk",
+            **target,
+        )
+        assert engine._atspi_result(guard) is True
+        monkeypatch.setattr(
+            engine,
+            "_run_kwin_query",
+            lambda _: {"ok": True, "result": {"active": "fixture-window", "current": "desk"}},
+        )
+        probe = measure(engine, 2)
+        assert probe["passed"] == 2
+        assert len(probe["elapsed_ms"]) == 2
         edit = engine._run_atspi(
             "edit_text",
             mode="replace",

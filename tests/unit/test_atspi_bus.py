@@ -75,7 +75,8 @@ def test_worker_receives_the_address_and_follows_the_bus_id(
     monkeypatch.setattr(core.process_registry, "poll", lambda proc: None)
     teardown = Mock(side_effect=lambda: setattr(engine, "_atspi_proc", None))
     monkeypatch.setattr(engine, "_teardown_atspi_worker", teardown)
-    spawn = Mock(side_effect=lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr("kwin_mcp.geometry._ScriptOwner.watch", lambda *_: None)
+    spawn = Mock(side_effect=lambda *args, **kwargs: SimpleNamespace(pid=123))
     monkeypatch.setattr(core.process_registry, "spawn", spawn)
 
     first = engine._ensure_atspi_worker()
