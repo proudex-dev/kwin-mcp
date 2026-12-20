@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import subprocess
 import sys
 import textwrap
@@ -37,6 +38,8 @@ _WORKER = textwrap.dedent(
         return False
 
     GLib.timeout_add(50, tick)
+    sys.stderr.write("ready\\n")
+    sys.stderr.flush()
     accessibility._serve(1)
     """
 )
@@ -56,6 +59,9 @@ def test_worker_dispatches_main_context_while_idle() -> None:
     assert proc.stdin is not None
     assert proc.stdout is not None
     assert proc.stderr is not None
+    # Start the idle interval only after the worker has imported GLib.
+    assert select.select([proc.stderr], [], [], 10)[0]
+    assert proc.stderr.readline() == b"ready\n"
     time.sleep(0.5)
     proc.stdin.write(b'{"op": "no-such-op"}\n')
     proc.stdin.flush()
