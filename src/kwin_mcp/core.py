@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal
 from xml.etree import ElementTree
 
-from kwin_mcp import progress
+from kwin_mcp import paste_structure, progress
 from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import FOCUS_REASONS, PASTE_WALK_S
 from kwin_mcp.geometry import script_owner, select_one, select_windows, window_from_kwin
@@ -512,6 +512,7 @@ class AutomationEngine:
         self,
         screenshot_max_edge: int = 0,
         element_query_max_bytes: int = DEFAULT_ELEMENT_QUERY_MAX_BYTES,
+        paste_snapshot: Literal["on-failure", "always"] = "on-failure",
     ) -> None:
         if screenshot_max_edge < 0:
             msg = f"screenshot_max_edge must be 0 or positive, got {screenshot_max_edge}"
@@ -519,6 +520,7 @@ class AutomationEngine:
         if element_query_max_bytes < 0:
             msg = f"element_query_max_bytes must be 0 or positive, got {element_query_max_bytes}"
             raise ValueError(msg)
+        self._paste_snapshot = paste_snapshot
         self._screenshot_max_edge = screenshot_max_edge
         # Byte budget of the elements element_query returns inline; 0 = no cap.
         self._element_query_max_bytes = element_query_max_bytes
@@ -758,14 +760,14 @@ class AutomationEngine:
         last_error = ""
         sent = False
         prepare = op == "prepare_activation"
-        guard = op == "paste_guard"
+        guard = op in ("paste_guard", "paste_structure")
         with contextlib.ExitStack() as stack:
             if not self._atspi_lock.acquire(blocking=not (prepare or guard)):
                 return {"ok": True, "result": False}
             stack.callback(self._atspi_lock.release)
             if guard:
-                # Only the worker that completed the scan can authorize V. Never
-                # probe, spawn, retry or wait for worker teardown with Ctrl down.
+                # Only the worker that completed the scan can authorize V or
+                # describe its baseline. Never spawn, retry or wait for teardown.
                 proc = self._atspi_proc
                 end = kwargs.get("deadline")
                 if not valid_deadline(end):
@@ -2412,9 +2414,11 @@ class AutomationEngine:
         expected: str | None = None
         observed: str | None = None
         post_detail = ""
+        structure = None
+        post_checks = 0
 
         def focus_ref(ref: str | None, *, after: bool = False) -> str | None:
-            nonlocal reason, expected, observed, post_detail
+            nonlocal reason, expected, observed, post_detail, structure, post_checks
             seconds = deadline - time.monotonic()
             if seconds <= 0:
                 reason = "deadline_expired"
@@ -2423,6 +2427,11 @@ class AutomationEngine:
             readback: dict[str, Any] = {}
             if after:
                 readback["after_paste"] = True
+                post_checks += 1
+                if post_checks == 2:
+                    readback["final_expected"] = expected
+                    if self._paste_snapshot == "always":
+                        readback["retain_scan"] = True
             elif ref is not None:
                 readback["insert"] = fields["text"]
             try:
@@ -2443,6 +2452,7 @@ class AutomationEngine:
             if after:
                 # The last check, after release, decides the receipt.
                 observed = digest
+                structure = paste_structure.validated(reply.get("post_structure"))
                 detail = reply.get("post_focus_detail")
                 if result == ref and detail in ("target_popup_tolerated", "field_ancestry"):
                     post_detail = detail
@@ -2516,6 +2526,28 @@ class AutomationEngine:
             receipt["post_focus_detail"] = reason
         elif post_detail:
             receipt["post_focus_detail"] = post_detail
+        if receipt.get("dispatch") == "uncertain" or (
+            receipt.get("dispatch") == "confirmed" and self._paste_snapshot == "always"
+        ):
+            # Delay success sampling until the verdict is final. A worker
+            # timeout during diagnostics must not turn success into failure.
+            # Transfer, release and outer window failures may bypass the focus
+            # worker entirely. Sample only the same worker, without any retry.
+            remaining = min(0.5, deadline - time.monotonic())
+            if structure is None and remaining > 0.05:
+                with contextlib.suppress(Exception):
+                    response = self._run_atspi(
+                        "paste_structure",
+                        retry=False,
+                        timeout_s=remaining,
+                        deadline=time.monotonic() + remaining,
+                        ref=ref,
+                        window_id=fields["window_id"],
+                    )
+                    structure = paste_structure.validated(response.get("result"))
+            evidence = structure or {"unavailable": True}
+            receipt["post_structure"] = evidence
+            receipt["post_snapshot"] = paste_structure.summary(evidence)
         if receipt.get("reason") == "target_changed":
             receipt["reason"] = receipt["subreason"] = reason
         return receipt

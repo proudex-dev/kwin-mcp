@@ -212,7 +212,11 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     assert result.pop("subreason") == reasons.get(disturbance, "expected_missing")
     assert result == (
         # This stub dispatches keys without providing any readback.
-        {"dispatch": "uncertain"}
+        {
+            "dispatch": "uncertain",
+            "post_structure": {"unavailable": True},
+            "post_snapshot": {"unavailable": True},
+        }
         if disturbance == "none"
         else {"dispatch": "rejected", "reason": reasons[disturbance]}
     )
@@ -591,6 +595,8 @@ def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
         if op == "paste_guard":
             clock.now += 0.030
             return {"result": True}
+        if op == "paste_structure":
+            return {"result": {"name": "private-marker"}}
         reads.append(op)
         clock.now += 0.050
         reply = {"result": "bound"}
@@ -639,6 +645,8 @@ def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
         return
     assert keys == [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
     assert timings["pre_ctrl"] == 50 and timings["ctrl_to_v"] == 40
+    if fault:
+        assert reply.pop("post_structure") == reply.pop("post_snapshot") == {"unavailable": True}
     if fault in {"post_focus", "final_focus"}:
         assert reply.pop("post_focus_detail") == "focus_changed"
     assert reply == (

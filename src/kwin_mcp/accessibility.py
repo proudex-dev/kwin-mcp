@@ -28,12 +28,13 @@ import re
 import sys
 import time
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import gi
 
+from kwin_mcp import post_snapshot
 from kwin_mcp.deadline import valid_deadline
 from kwin_mcp.editable_text import TEXT_INPUT_ROLES
 from kwin_mcp.models import (
@@ -244,6 +245,9 @@ class _PasteBaseline:
     node: Any
     ancestors: list[Any]
     tops: list[Any]
+    removable: list[Any]
+    browser_ui: bool
+    window_state: dict
     windows: set[tuple[int, str]]
     popups: set[tuple[int, str]]
 
@@ -262,6 +266,7 @@ class _RefTable:
         self._entries: OrderedDict[str, _RefEntry] = OrderedDict()
         self._counter = 0
         self.paste_baseline: _PasteBaseline | None = None
+        self.paste_scan: tuple[str, str, _WalkLimits] | None = None
         self.paste_guard: tuple[str, str, Callable[[float, str], bool]] | None = None
 
     def __len__(self) -> int:
@@ -348,9 +353,13 @@ class _WalkLimits:
     paste_mapping_error: str = ""
     post_paste_field: Any | None = None
     post_detail: str = ""
+    post_view: tuple[list[Any], list[KWinWindow], frozenset[int]] | None = None
+    post_focus: list[tuple[Any, Any, list[str], list[Any]]] = field(default_factory=list)
     field_focus_proxy: Any | None = None
     arm_paste: bool = False
     paste_guard: Callable[[float, str], bool] | None = None
+    removable: list[Any] = field(default_factory=list)
+    editable_tops: list[Any] = field(default_factory=list)
     idle_editors: list[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1569,6 +1578,9 @@ def _focused_descendants(
             if not limits.admit():
                 raise ActivationRefusedError("focus_unreadable")
             states = _fresh_states(node)
+            # Removal eligibility must not depend on the bounded peer sample.
+            if "editable" in states and frame not in limits.editable_tops:
+                limits.editable_tops.append(frame)
             # Retain a constant-size veto for conflicting editable peers even
             # when Collection is empty. Never enumerate descendants under Ctrl.
             if (
@@ -1579,6 +1591,10 @@ def _focused_descendants(
             ):
                 limits.idle_editors.append(node)
             if "focused" in states:
+                if limits.post_paste_field is not None and len(limits.post_focus) < 16:
+                    # Keep the root and first eight levels even for very deep trees.
+                    chain = path[:] if depth <= 256 else path[:9] + path[-247:]
+                    limits.post_focus.append((frame, node, states, chain))
                 kind = _focus_kind(node.get_role_name(), states, chromium)
                 hint = (node, depth, kind)
                 if hint in hints:
@@ -1870,41 +1886,70 @@ def _popup_owner(top: Any) -> Any | None:
     return owner
 
 
+def _browser_field(field_node: Any) -> bool:
+    baseline = _REFS.paste_baseline
+    return bool(
+        baseline
+        and baseline.browser_ui
+        and baseline.node == field_node
+        and all(
+            _normalized_role(node.get_role_name()) != "document web" for node in baseline.ancestors
+        )
+    )
+
+
 def _completion_list(top: Any, field_node: Any, limits: _WalkLimits) -> bool:
-    """Chromium can expose a frame around the actual controlled list box."""
-    if "supports-autocompletion" not in _fresh_states(field_node):
+    """Follow the unique controlled list back to the top, checking both directions."""
+    if "supports-autocompletion" not in _fresh_states(field_node) or not _browser_field(field_node):
         return False
-    node = top
-    for _ in range(8):
+    links = [
+        rel
+        for rel in getattr(field_node, "get_relation_set", lambda: [])()
+        if rel.get_relation_type().value_nick == "controller-for"
+    ]
+    if len(links) != 1 or links[0].get_n_targets() != 1:
+        return False
+    node = links[0].get_target(0)
+    if node is None or _normalized_role(node.get_role_name()) not in {
+        "list",
+        "list box",
+        "listbox",
+    }:
+        return False
+    for depth in range(8):
         if not limits.admit():
             raise ActivationRefusedError("focus_unreadable")
-        role = _normalized_role(node.get_role_name())
-        owner = _popup_owner(node)
-        if owner is not None and owner != field_node:
+        if _popup_owner(node) not in (None, field_node):
             return False
-        if role in {"list", "list box", "listbox"}:
-            links = [
-                rel
-                for rel in getattr(field_node, "get_relation_set", lambda: [])()
-                if rel.get_relation_type().value_nick == "controller-for"
-            ]
-            if links:
-                return (
-                    len(links) == 1
-                    and links[0].get_n_targets() == 1
-                    and links[0].get_target(0) == node
-                )
-            return owner == field_node or _popup_owner(top) == field_node
-        if (
-            role not in {"frame", "window", "popup", "panel", "filler"}
-            or node.get_child_count() != 1
-        ):
+        if depth and _normalized_role(node.get_role_name()) not in {
+            "frame",
+            "window",
+            "popup",
+            "panel",
+            "filler",
+        }:
             return False
-        child = node.get_child_at_index(0)
-        if child is None or child.get_parent() != node:
+        if node == top:
+            return True
+        parent = node.get_parent()
+        if parent is None or not _enumerates(parent, node):
             return False
-        node = child
+        node = parent
     return False
+
+
+def _valid_top_change(
+    before: list[Any], after: list[Any], removable: list[Any], extra: Any, field_node: Any
+) -> bool:
+    """Survivors retain identity, multiplicity and order. Permit one proven addition."""
+    if before == after:
+        return True
+    survivors = [top for top in before if top not in removable or top in after]
+    if len(survivors) != len(before) and not _browser_field(field_node):
+        return False
+    if extra is not None and extra not in before and after.count(extra) == 1:
+        return survivors == [top for top in after if top != extra]
+    return survivors == after
 
 
 def _check_paste_toplevels(
@@ -1918,6 +1963,7 @@ def _check_paste_toplevels(
     held: bool = False,
 ) -> tuple[KWinWindow | None, Any | None]:
     """Check native overlays and identify any post-transfer completion."""
+    limits.removable.clear()
     deadline = limits.deadline
     live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
 
@@ -1943,7 +1989,9 @@ def _check_paste_toplevels(
                 and not w["deleted"]
                 and (w["transientFor"] == target or (w["pid"], w["id"]) not in known)
             ):
-                raise ActivationRefusedError("popup_foreign")
+                raise ActivationRefusedError(
+                    "popup_foreign_tooltip" if w.get("tooltip") else "popup_foreign"
+                )
     dropdown = None
     for w in live:
         if w["id"] == target:
@@ -2028,6 +2076,11 @@ def _check_paste_toplevels(
                 not held and _focused_descendants(top, limits, chromium=False)
             ):
                 raise ActivationRefusedError("activation_conflict")
+            # The held check inherits every editable veto from the full scans.
+            if top not in limits.editable_tops and (
+                rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window"
+            ):
+                limits.removable.append(top)
             continue
         if top == frame:
             raise ActivationRefusedError("activation_conflict")
@@ -2053,14 +2106,21 @@ def _check_paste_toplevels(
         # ordinary before/after stability check within each individual scan.
         baseline = _REFS.paste_baseline
         assert baseline is not None
+        # A retained surface can gain an editor after V and disappear
+        # before release. Later checks may only narrow the held allowance.
+        if any(top in limits.editable_tops for top in baseline.removable):
+            baseline = replace(
+                baseline,
+                removable=[top for top in baseline.removable if top not in limits.editable_tops],
+            )
+            _REFS.paste_baseline = baseline
         expected = baseline.windows
         if dropdown is not None:
             expected = expected | {(dropdown["pid"], dropdown["id"])}
         if {(w["pid"], w["id"]) for w in live} != expected:
             raise ActivationRefusedError("frame_changed")
-        if children != baseline.tops and (
-            completion_top is None
-            or [top for top in children if top != completion_top] != baseline.tops
+        if not _valid_top_change(
+            baseline.tops, children, baseline.removable, completion_top, field_node
         ):
             raise ActivationRefusedError("popup_unlinked")
     if dropdown is not None or completion_top is not None:
@@ -2079,6 +2139,7 @@ def _field_proxy(field_node: Any, proxy: Any) -> int:
         or "focused" not in focus
         or "editable" in focus
         or field_node.get_role_name() != "entry"
+        or not _browser_field(field_node)
     ):
         return 0
     role = _normalized_role(proxy.get_role_name())
@@ -2113,6 +2174,7 @@ def _bind_paste_focus(
     window = mapping.window
     target = window["id"]
     _check_paste_toplevels(children, frame, kwin, pids, target, limits)
+    idle_tops = list(limits.removable)
     qt = (getattr(app, "get_toolkit_name", lambda: "")() or "").casefold() == "qt"
     chromium = _chromium(app)
     candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
@@ -2149,6 +2211,8 @@ def _bind_paste_focus(
         after: list[KWinWindow], budget: _WalkLimits = limits, *, held: bool = False
     ) -> bool:
         try:
+            if budget.post_paste_field is not None:
+                budget.post_view = children, after, pids
             if [w["id"] for w in after if w["active"]] != [target]:
                 return False
             node = field_node
@@ -2161,6 +2225,8 @@ def _bind_paste_focus(
             if node != frame:
                 return False
             current = _toplevels(app, budget)
+            if budget.post_paste_field is not None:
+                budget.post_view = current, after, pids
             if frame.get_parent() != app:
                 return False
             if held:
@@ -2171,8 +2237,12 @@ def _bind_paste_focus(
             mapping.completion, extra = _check_paste_toplevels(
                 current, frame, after, pids, target, budget, held=held
             )
-            if current != children and (
-                extra is None or [top for top in current if top != extra] != children
+            if not _valid_top_change(
+                children,
+                current,
+                idle_tops if budget.post_paste_field is not None else [],
+                extra,
+                field_node,
             ):
                 return False
             # Ordinary mappings have no separate frame verifier. Even a
@@ -2187,6 +2257,12 @@ def _bind_paste_focus(
                     field_node,
                     ancestors,
                     children,
+                    [top for top in idle_tops if top in budget.removable],
+                    chromium
+                    and all(
+                        _normalized_role(a.get_role_name()) != "document web" for a in ancestors
+                    ),
+                    post_snapshot.window_baseline(after, target, pids),
                     {(w["pid"], w["id"]) for w in after if w["pid"] in pids and not w["deleted"]},
                     {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
                 )
@@ -2210,6 +2286,10 @@ def _bind_paste_focus(
                 and _focus_kind(role, final, chromium) == "input"
                 and time.monotonic() < budget.deadline
             )
+        except ActivationRefusedError as exc:
+            if str(exc) == "popup_foreign_tooltip":
+                raise
+            return False
         except Exception:
             return False
 
@@ -2235,7 +2315,8 @@ def _bind_paste_focus(
                 return False
             if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
                 return False
-            valid = verify(after, _WalkLimits(deadline=deadline), held=True)
+            held_limits = _WalkLimits(deadline=deadline, editable_tops=limits.editable_tops)
+            valid = verify(after, held_limits, held=True)
             if not valid:
                 _REFS.paste_baseline = None
             return valid
@@ -2285,6 +2366,8 @@ def _resolve_app(
         return frozenset({pid}), _unmapped("window-set-mismatch"), children
 
     pids = _window_pids(pid, kwin)
+    if limits is not None and limits.post_paste_field is not None:
+        limits.post_view = children, kwin, pids
     mappings: list[_WindowMapping] = []
     poisoned = False
     for child in children:
@@ -2805,6 +2888,10 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     op = request.get("op", "")
     # Only the immediate next worker request can use a completed pre-Ctrl scan.
     pending, _REFS.paste_guard = _REFS.paste_guard, None
+    saved, _REFS.paste_scan = _REFS.paste_scan, None
+    if op == "paste_structure":
+        scan = saved[2] if saved and saved[:2] == (request["window_id"], request["ref"]) else None
+        return {"ok": True, "result": post_snapshot.capture(request, scan)}
     if op != "paste_focus" or not request.get("after_paste"):
         _REFS.paste_baseline = None
     if op == "paste_guard":
@@ -2867,9 +2954,22 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
 
         diagnostics = FocusDiagnostics()
         ref = paste_focus(request, diagnostics)
-        if ref is None:
-            return {"ok": True, "result": None, "reason": diagnostics.reason}
         result: dict[str, Any] = {"ok": True, "result": ref}
+        if request.get("after_paste") and (
+            ref is None
+            or (
+                "final_expected" in request
+                and (
+                    not diagnostics.text_digest
+                    or request["final_expected"] != diagnostics.text_digest
+                )
+            )
+        ):
+            result["post_structure"] = post_snapshot.capture(request, diagnostics.scan)
+        elif request.get("retain_scan") and diagnostics.scan is not None and ref is not None:
+            _REFS.paste_scan = (request["window_id"], ref, diagnostics.scan)
+        if ref is None:
+            return {**result, "reason": diagnostics.reason}
         if diagnostics.text_digest is not None:
             result["text_digest"] = diagnostics.text_digest
         if diagnostics.post_detail:

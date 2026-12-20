@@ -168,6 +168,7 @@ class ServerFlags:
     detach_live_on_exit: bool = False
     # Byte budget of the elements element_query returns inline; 0 = no cap.
     element_query_max_bytes: int = DEFAULT_ELEMENT_QUERY_MAX_BYTES
+    paste_snapshot: Literal["on-failure", "always"] = "on-failure"
 
 
 def _max_edge_value(text: str) -> int:
@@ -214,7 +215,11 @@ def _parse_argv(argv: Sequence[str]) -> ServerFlags:
     parser.add_argument(
         "--element-query-max-bytes", type=_byte_count_value, action="append", metavar="N"
     )
+    parser.add_argument("--paste-snapshot", choices=("on-failure", "always"), action="append")
     args = parser.parse_args(list(argv))
+    snapshots = args.paste_snapshot or []
+    if len(snapshots) > 1:
+        parser.error("--paste-snapshot may only be specified once")
     edges: list[int] = args.screenshot_max_edge or []
     if len(edges) > 1:
         parser.error("--screenshot-max-edge may only be specified once")
@@ -229,6 +234,7 @@ def _parse_argv(argv: Sequence[str]) -> ServerFlags:
         parser.error("--element-query-max-bytes may only be specified once")
     return ServerFlags(
         default_live_session=args.default_live_session,
+        paste_snapshot=snapshots[0] if snapshots else "on-failure",
         screenshot_images=args.screenshot_images,
         screenshot_max_edge=edges[0] if edges else 0,
         live_consent=consents[0] if consents else "elicit",
@@ -244,6 +250,7 @@ _USAGE = """\
 usage: kwin-mcp [-h] [--default-live-session] [--screenshot-images] [--screenshot-max-edge N]
                 [--live-consent {elicit,refuse}] [--idle-exit SECONDS]
                 [--detach-live-on-exit] [--element-query-max-bytes N]
+                [--paste-snapshot {on-failure,always}]
 
 kwin-mcp: MCP server for GUI automation on KDE Plasma 6 Wayland.
 
@@ -253,6 +260,9 @@ run kwin-mcp-cli.
 
 options:
   -h, --help              show this help message and exit
+  --paste-snapshot {on-failure,always}
+                          collect structural paste evidence on failure (default)
+                          or also after confirmed delivery for comparison
   --default-live-session  tell the client that this server is meant for the live
                           desktop: session_connect is recommended over session_start
                           (an isolated virtual session); tool behaviour is unchanged
@@ -2161,6 +2171,7 @@ def build_server(argv: Sequence[str] = (), *, engine: AutomationEngine | None = 
     if engine is None:
         engine = AutomationEngine(
             screenshot_max_edge=flags.screenshot_max_edge,
+            paste_snapshot=flags.paste_snapshot,
             element_query_max_bytes=flags.element_query_max_bytes,
         )
     return KwinServer(engine, flags)

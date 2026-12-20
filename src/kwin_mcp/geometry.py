@@ -41,7 +41,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from kwin_mcp.deadline import valid_deadline
 
@@ -77,6 +77,7 @@ class KWinWindow(TypedDict):
     dialog: bool
     utility: bool
     popup: bool
+    tooltip: NotRequired[bool]
     managed: bool
     deleted: bool
     desktop: bool
@@ -119,7 +120,7 @@ for (var i = 0; i < windows.length; i++) {
         pid: w.pid, id: String(w.internalId),
         resourceClass: String(w.resourceClass), caption: w.caption,
         normal: w.normalWindow, dialog: w.dialog, utility: w.utility,
-        popup: w.popupWindow,
+        popup: w.popupWindow, tooltip: w.tooltip,
         managed: w.managed, deleted: w.deleted,
         desktop: w.desktopWindow, dock: w.dock, notification: w.notification,
         active: w === active,
@@ -507,6 +508,7 @@ def _parse_windows(payload: str) -> list[KWinWindow]:
                     dialog=bool(record["dialog"]),
                     utility=bool(record["utility"]),
                     popup=bool(record["popup"]),
+                    tooltip=record.get("tooltip") is True,
                     managed=bool(record["managed"]),
                     deleted=bool(record["deleted"]),
                     desktop=bool(record["desktop"]),

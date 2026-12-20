@@ -11,6 +11,8 @@ from kwin_mcp.server import ServerFlags, _parse_argv
 
 _USAGE_ERROR_ARGV = [
     ["--default"],
+    ["--paste-snapshot=invalid"],
+    ["--paste-snapshot=always", "--paste-snapshot=always"],
     ["foo"],
     ["--screenshot-max-edge", "٣"],
     ["--screenshot-max-edge", "1", "--screenshot-max-edge", "2"],
@@ -86,6 +88,7 @@ def test_usage_lists_every_flag() -> None:
         "--idle-exit SECONDS",
         "--detach-live-on-exit",
         "--element-query-max-bytes N",
+        "--paste-snapshot {on-failure,always}",
     ):
         assert flag in usage, flag
     assert usage.rstrip().endswith("Documentation: https://github.com/isac322/kwin-mcp#readme")
@@ -99,4 +102,5 @@ def test_usage_lists_every_flag() -> None:
         "--idle-exit",
         "--detach-live-on-exit",
         "--element-query-max-bytes",
+        "--paste-snapshot",
     ]
