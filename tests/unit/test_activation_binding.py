@@ -1117,6 +1117,17 @@ def test_ctrl_guard_is_bound_to_one_full_check(chrome, monkeypatch):
     "case",
     [
         "attached",
+        "branched",
+        "branched_focus",
+        "orphan",
+        "reverse_only",
+        "web_wrapped",
+        "web_proxy",
+        "removed",
+        "removed_focused",
+        "reordered",
+        "removed_mapped",
+        "foreign_tooltip",
         "controlled",
         "stolen",
         "peer",
@@ -1140,7 +1151,12 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
     field = chrome.field
     field.states.extend(["editable", "supports-autocompletion"])
     combo = Node("", "combo box", children=[field])
-    toolbar = Node("", "tool bar", children=[combo], parent=chrome.frame)
+    toolbar = Node(
+        "",
+        "document web" if case.startswith("web_") else "tool bar",
+        children=[combo],
+        parent=chrome.frame,
+    )
     chrome.frame.children[0] = toolbar
     # Chrome retains unmapped, showing frames and reports document-local focus.
     chrome.app.children.append(Node("", "frame", (0, 0, 856, 89), parent=chrome.app))
@@ -1161,15 +1177,21 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
 
     def disturb(_view):
         field.text = "x" if case != "mismatch" else "abc"
+        if case.startswith("removed"):
+            chrome.app.children.pop({"removed_focused": -2, "removed_mapped": 0}.get(case, -1))
+            return
+        if case == "reordered":
+            chrome.app.children.reverse()
+            return
         if case == "reparented":
             toolbar.children[0] = Node("", "combo box", children=[field], parent=toolbar)
             return
         if case == "extra_window":
             chrome.windows.append(kwin_window(42, "extra", "", [0, 0, 320, 240]))
             return
-        if case in {"inline", "wrapper", "other_child", "peer"}:
+        if case in {"inline", "wrapper", "other_child", "peer", "web_proxy"}:
             field.states.remove("focused")
-            if case == "wrapper":
+            if case in {"wrapper", "web_proxy"}:
                 combo.states.append("focused")
             elif case == "peer":
                 add_focus(toolbar, "entry", "editable")
@@ -1182,6 +1204,8 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
         popup.update(popup=True, normal=False, transient=True, transientFor="target")
         chrome.windows.append(popup)
         if case.startswith("foreign"):
+            if case == "foreign_tooltip":
+                popup["tooltip"] = True
             if case == "foreign_unparented":
                 popup["transientFor"] = ""
             return
@@ -1189,6 +1213,16 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
         options = Node("", "list box", children=[row])
         top = Node("", "frame", (0, 0, 856, 218), [Node("", children=[options])], parent=chrome.app)
         chrome.app.children.append(top)
+        if case.startswith("branched") or case == "orphan":
+            chrome.windows.pop()
+            panel = top.children[0]
+            panel.children.insert(0, Node("", "panel", parent=panel))
+            if case == "branched_focus":
+                panel.children[0].states.append("focused")
+            if case == "orphan":
+                panel.children.pop()
+        if case not in {"unlinked", "unlinked_accessible", "reverse_only"}:
+            link(field, "controller-for", options)
         if case == "unlinked_accessible":
             chrome.windows.pop()
         elif case == "controlled":
@@ -1213,12 +1247,12 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
 
     reply, keys = run_paste(chrome, monkeypatch, "v", disturb)
     assert len(keys) == 4
-    if case in {"attached", "controlled", "inline", "wrapper"}:
+    if case in {"attached", "controlled", "inline", "wrapper", "branched", "removed"}:
         assert reply["dispatch"] == "confirmed"
         assert "final_readback" in reply["timings_ms"]
-        if case in {"attached", "controlled"}:
+        if case in {"attached", "controlled", "branched"}:
             assert reply["subreason"] == "post_focus_target_popup_tolerated"
-        else:
+        elif case != "removed":
             assert reply["post_focus_detail"] == "field_ancestry"
     else:
         assert reply["dispatch"] == "uncertain"
@@ -1229,7 +1263,11 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
             assert reply["post_focus_detail"] == "target_popup_tolerated"
         else:
             assert reply["subreason"] == "post_focus"
+            if case == "foreign_tooltip":
+                assert reply["post_focus_detail"] == "popup_foreign_tooltip"
             assert reply["post_focus_detail"] in {
+                "activation_mismatch",
+                "popup_foreign_tooltip",
                 "popup_foreign",
                 "popup_focused",
                 "popup_unlinked",

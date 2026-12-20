@@ -244,6 +244,8 @@ class _PasteBaseline:
     node: Any
     ancestors: list[Any]
     tops: list[Any]
+    removable: list[Any]
+    browser_ui: bool
     windows: set[tuple[int, str]]
     popups: set[tuple[int, str]]
 
@@ -351,6 +353,7 @@ class _WalkLimits:
     field_focus_proxy: Any | None = None
     arm_paste: bool = False
     paste_guard: Callable[[float, str], bool] | None = None
+    removable: list[Any] = field(default_factory=list)
     idle_editors: list[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1870,41 +1873,68 @@ def _popup_owner(top: Any) -> Any | None:
     return owner
 
 
+def _browser_field(field_node: Any) -> bool:
+    baseline = _REFS.paste_baseline
+    return bool(
+        baseline
+        and baseline.browser_ui
+        and baseline.node == field_node
+        and all(
+            _normalized_role(node.get_role_name()) != "document web" for node in baseline.ancestors
+        )
+    )
+
+
 def _completion_list(top: Any, field_node: Any, limits: _WalkLimits) -> bool:
-    """Chromium can expose a frame around the actual controlled list box."""
-    if "supports-autocompletion" not in _fresh_states(field_node):
+    """Follow the unique controlled list back to the top, checking both directions."""
+    if "supports-autocompletion" not in _fresh_states(field_node) or not _browser_field(field_node):
         return False
-    node = top
-    for _ in range(8):
+    links = [
+        rel
+        for rel in getattr(field_node, "get_relation_set", lambda: [])()
+        if rel.get_relation_type().value_nick == "controller-for"
+    ]
+    if len(links) != 1 or links[0].get_n_targets() != 1:
+        return False
+    node = links[0].get_target(0)
+    if node is None or _normalized_role(node.get_role_name()) not in {
+        "list",
+        "list box",
+        "listbox",
+    }:
+        return False
+    for depth in range(8):
         if not limits.admit():
             raise ActivationRefusedError("focus_unreadable")
-        role = _normalized_role(node.get_role_name())
-        owner = _popup_owner(node)
-        if owner is not None and owner != field_node:
+        if _popup_owner(node) not in (None, field_node):
             return False
-        if role in {"list", "list box", "listbox"}:
-            links = [
-                rel
-                for rel in getattr(field_node, "get_relation_set", lambda: [])()
-                if rel.get_relation_type().value_nick == "controller-for"
-            ]
-            if links:
-                return (
-                    len(links) == 1
-                    and links[0].get_n_targets() == 1
-                    and links[0].get_target(0) == node
-                )
-            return owner == field_node or _popup_owner(top) == field_node
-        if (
-            role not in {"frame", "window", "popup", "panel", "filler"}
-            or node.get_child_count() != 1
-        ):
+        if depth and _normalized_role(node.get_role_name()) not in {
+            "frame",
+            "window",
+            "popup",
+            "panel",
+            "filler",
+        }:
             return False
-        child = node.get_child_at_index(0)
-        if child is None or child.get_parent() != node:
+        if node == top:
+            return True
+        parent = node.get_parent()
+        if parent is None or not _enumerates(parent, node):
             return False
-        node = child
+        node = parent
     return False
+
+
+def _valid_top_change(
+    before: list[Any], after: list[Any], removable: list[Any], extra: Any
+) -> bool:
+    """Survivors retain identity, multiplicity and order. Permit one proven addition."""
+    if before == after:
+        return True
+    survivors = [top for top in before if top not in removable or top in after]
+    if extra is not None and extra not in before and after.count(extra) == 1:
+        return survivors == [top for top in after if top != extra]
+    return survivors == after
 
 
 def _check_paste_toplevels(
@@ -1943,7 +1973,9 @@ def _check_paste_toplevels(
                 and not w["deleted"]
                 and (w["transientFor"] == target or (w["pid"], w["id"]) not in known)
             ):
-                raise ActivationRefusedError("popup_foreign")
+                raise ActivationRefusedError(
+                    "popup_foreign_tooltip" if w.get("tooltip") else "popup_foreign"
+                )
     dropdown = None
     for w in live:
         if w["id"] == target:
@@ -2028,6 +2060,10 @@ def _check_paste_toplevels(
                 not held and _focused_descendants(top, limits, chromium=False)
             ):
                 raise ActivationRefusedError("activation_conflict")
+            # The full scan proved the subtree idle. The held check only
+            # revalidates top-level state and mapping, never walks descendants.
+            if rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window":
+                limits.removable.append(top)
             continue
         if top == frame:
             raise ActivationRefusedError("activation_conflict")
@@ -2058,10 +2094,7 @@ def _check_paste_toplevels(
             expected = expected | {(dropdown["pid"], dropdown["id"])}
         if {(w["pid"], w["id"]) for w in live} != expected:
             raise ActivationRefusedError("frame_changed")
-        if children != baseline.tops and (
-            completion_top is None
-            or [top for top in children if top != completion_top] != baseline.tops
-        ):
+        if not _valid_top_change(baseline.tops, children, baseline.removable, completion_top):
             raise ActivationRefusedError("popup_unlinked")
     if dropdown is not None or completion_top is not None:
         limits.post_detail = "target_popup_tolerated"
@@ -2079,6 +2112,7 @@ def _field_proxy(field_node: Any, proxy: Any) -> int:
         or "focused" not in focus
         or "editable" in focus
         or field_node.get_role_name() != "entry"
+        or not _browser_field(field_node)
     ):
         return 0
     role = _normalized_role(proxy.get_role_name())
@@ -2113,6 +2147,7 @@ def _bind_paste_focus(
     window = mapping.window
     target = window["id"]
     _check_paste_toplevels(children, frame, kwin, pids, target, limits)
+    idle_tops = list(limits.removable)
     qt = (getattr(app, "get_toolkit_name", lambda: "")() or "").casefold() == "qt"
     chromium = _chromium(app)
     candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
@@ -2171,8 +2206,8 @@ def _bind_paste_focus(
             mapping.completion, extra = _check_paste_toplevels(
                 current, frame, after, pids, target, budget, held=held
             )
-            if current != children and (
-                extra is None or [top for top in current if top != extra] != children
+            if not _valid_top_change(
+                children, current, idle_tops if budget.post_paste_field is not None else [], extra
             ):
                 return False
             # Ordinary mappings have no separate frame verifier. Even a
@@ -2187,6 +2222,11 @@ def _bind_paste_focus(
                     field_node,
                     ancestors,
                     children,
+                    [top for top in idle_tops if top in budget.removable],
+                    chromium
+                    and all(
+                        _normalized_role(a.get_role_name()) != "document web" for a in ancestors
+                    ),
                     {(w["pid"], w["id"]) for w in after if w["pid"] in pids and not w["deleted"]},
                     {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
                 )
@@ -2210,6 +2250,10 @@ def _bind_paste_focus(
                 and _focus_kind(role, final, chromium) == "input"
                 and time.monotonic() < budget.deadline
             )
+        except ActivationRefusedError as exc:
+            if str(exc) == "popup_foreign_tooltip":
+                raise
+            return False
         except Exception:
             return False
 

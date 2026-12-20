@@ -32,6 +32,7 @@ FOCUS_REASONS = frozenset(
         "focus_not_reported",
         "multiple_focused",
         "popup_foreign",
+        "popup_foreign_tooltip",
         "popup_unlinked",
         "popup_focused",
     }
