@@ -221,8 +221,9 @@ def run_paste(
     on_press=None,
     snapshot=None,
     before_ctrl=None,
+    engine=None,
 ):
-    engine = AutomationEngine()
+    engine = engine or AutomationEngine()
     keys = []
     ctrl, vee = inputs.chord_keycodes("ctrl+v")
     view = {"current": "desk", "active": "target"}

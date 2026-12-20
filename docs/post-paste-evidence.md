@@ -1,6 +1,13 @@
 # Post-dispatch paste evidence
 
-The private paste transport returns structural evidence on uncertain delivery.
+By default (`kwin-mcp --paste-snapshot=on-failure`), the private paste
+transport returns structural evidence on uncertain delivery. For a success
+control, start the backend with `--paste-snapshot=always`. This process
+option also samples confirmed pastes after Ctrl release, selection cleanup,
+final readback and the delivery decision. It uses the same limits and schema.
+It can add latency. Remove the flag after collecting the comparison.
+The caller cannot enable the option in a paste request.
+
 The workstation gateway validates the schema again, retains `post_structure`
 only in the owner's input audit and rebuilds `post_snapshot` for the caller.
 No names, captions, field contents, raw identifiers, digests, coordinates,
@@ -23,7 +30,9 @@ and the two buses do not provide an atomic cross-bus snapshot.
   the client area. `changed` compares the recorded flags and size.
 - In `nodes`, parent zero means the top, other parent numbers are one-based
   indices into the flat node array. Depth runs from one through eight.
-  `focus` can include deeper observations from the deciding scan.
+  Focus paths from the deciding scan get priority over breadth-first
+  samples. `focus` can include deeper observations. For `popup_unlinked`,
+  check whether a focused descendant is in a newly added top.
 - Limits are 24 tops, 24 removed ordinals, 96 descendant samples (24 per
   top), four relation targets per node, 16 focus samples, 48 windows and
   48 KiB of JSON. The collector has a cooperative 350 ms budget inside the

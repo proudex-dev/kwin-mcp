@@ -1,4 +1,4 @@
-"""Bounded, observational evidence for a failed paste. Never used to authorize input."""
+"""Bounded, observational evidence for a dispatched paste. Never used to authorize input."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def window_baseline(windows: list[Any], target: str, pids: frozenset[int]) -> di
 
 
 def capture(request: dict[str, Any], scan: Any = None) -> dict[str, Any]:
-    """Reuse the failing scan. A missing worker, expiry or broken tree cannot change the verdict."""
+    """Reuse the deciding scan. Expiry or missing evidence cannot change the verdict."""
     from kwin_mcp import accessibility as ax
 
     try:
@@ -205,20 +205,6 @@ def _collect(
     except Exception:
         data["truncated"] = True
 
-    # Preserve focused nodes from the actual guard walk, even below the chain limit.
-    for top, node, states, path in getattr(scan, "post_focus", ()):
-        try:
-            check()
-            inside = False
-            for ancestor in path:
-                check()
-                if role(ancestor) == "document web":
-                    inside = True
-                    break
-            focus(node, tops.index(top), states, inside)
-        except Exception:
-            data["truncated"] = True
-
     # Collect top-level facts before spending the remaining budget on branches.
     roots = []
     for ordinal in (new + retained)[:24]:
@@ -259,37 +245,67 @@ def _collect(
             roots.append((ordinal, top, count))
         except Exception:
             data["truncated"] = True
+    # Reserve space for observed focus paths before broad sibling sets
+    # consume the sample. Reuse their one-based indices during BFS.
+    paths: dict[int, list[tuple[Any, int, int]]] = {}
+    visited: dict[int, int] = {}
+
+    def sample(node: Any, ordinal: int, parent: int, depth: int) -> int:
+        check()
+        for known, parent_id, index in paths.get(ordinal, ()):
+            if parent_id == parent and known == node:
+                return index
+        if visited.get(ordinal, 0) >= 24 or len(data["nodes"]) >= 96:
+            raise OverflowError
+        data["nodes"].append(
+            dict(
+                top=ordinal,
+                parent=parent,
+                depth=depth,
+                role=role(node),
+                children=number(node.get_child_count()),
+                relations=links(node),
+            )
+        )
+        visited[ordinal] = visited.get(ordinal, 0) + 1
+        return len(data["nodes"])
+
+    root_ordinals = {ordinal for ordinal, _, _ in roots}
+    for top, node, states, path in getattr(scan, "post_focus", ()):
+        try:
+            check()
+            ordinal = tops.index(top)
+            if path and path[0] == top and ordinal in root_ordinals:
+                parent = 0
+                for depth, child in enumerate(path[1:9], 1):
+                    index = sample(child, ordinal, parent, depth)
+                    paths.setdefault(ordinal, []).append((child, parent, index))
+                    parent = index
+            inside = False
+            for ancestor in path:
+                check()
+                if role(ancestor) == "document web":
+                    inside = True
+                    break
+            focus(node, ordinal, states, inside)
+        except Exception:
+            data["truncated"] = True
+
     for ordinal, top, count in roots:
         try:
             pending = deque([(top, count, 0, 1, False)])
-            visited = 0
             while pending:
                 parent, children, parent_id, depth, web = pending.popleft()
                 for index in range(children):
                     check()
-                    if visited >= 24 or len(data["nodes"]) >= 96:
-                        data["truncated"] = True
-                        pending.clear()
-                        break
                     node = parent.get_child_at_index(index)
-                    kind = role(node)
-                    count = number(node.get_child_count())
-                    data["nodes"].append(
-                        dict(
-                            top=ordinal,
-                            parent=parent_id,
-                            depth=depth,
-                            role=kind,
-                            children=count,
-                            relations=links(node),
-                        )
-                    )
-                    visited += 1
-                    inside = web or kind == "document web"
+                    node_id = sample(node, ordinal, parent_id, depth)
+                    item = data["nodes"][node_id - 1]
+                    inside = web or item["role"] == "document web"
                     focus(node, ordinal, ax._fresh_states(node), inside)
                     if depth < 8:
-                        pending.append((node, count, len(data["nodes"]), depth + 1, inside))
-                    elif count:
+                        pending.append((node, item["children"], node_id, depth + 1, inside))
+                    elif item["children"]:
                         data["truncated"] = True
         except Exception:
             data["truncated"] = True

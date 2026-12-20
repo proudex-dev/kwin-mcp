@@ -512,6 +512,7 @@ class AutomationEngine:
         self,
         screenshot_max_edge: int = 0,
         element_query_max_bytes: int = DEFAULT_ELEMENT_QUERY_MAX_BYTES,
+        paste_snapshot: Literal["on-failure", "always"] = "on-failure",
     ) -> None:
         if screenshot_max_edge < 0:
             msg = f"screenshot_max_edge must be 0 or positive, got {screenshot_max_edge}"
@@ -519,6 +520,7 @@ class AutomationEngine:
         if element_query_max_bytes < 0:
             msg = f"element_query_max_bytes must be 0 or positive, got {element_query_max_bytes}"
             raise ValueError(msg)
+        self._paste_snapshot = paste_snapshot
         self._screenshot_max_edge = screenshot_max_edge
         # Byte budget of the elements element_query returns inline; 0 = no cap.
         self._element_query_max_bytes = element_query_max_bytes
@@ -2428,6 +2430,8 @@ class AutomationEngine:
                 post_checks += 1
                 if post_checks == 2:
                     readback["final_expected"] = expected
+                    if self._paste_snapshot == "always":
+                        readback["retain_scan"] = True
             elif ref is not None:
                 readback["insert"] = fields["text"]
             try:
@@ -2522,7 +2526,11 @@ class AutomationEngine:
             receipt["post_focus_detail"] = reason
         elif post_detail:
             receipt["post_focus_detail"] = post_detail
-        if receipt.get("dispatch") == "uncertain":
+        if receipt.get("dispatch") == "uncertain" or (
+            receipt.get("dispatch") == "confirmed" and self._paste_snapshot == "always"
+        ):
+            # Delay success sampling until the verdict is final. A worker
+            # timeout during diagnostics must not turn success into failure.
             # Transfer, release and outer window failures may bypass the focus
             # worker entirely. Sample only the same worker, without any retry.
             remaining = min(0.5, deadline - time.monotonic())

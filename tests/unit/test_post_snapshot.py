@@ -1,4 +1,4 @@
-"""Failure-time evidence with fake AT-SPI and KWin only."""
+"""Post-dispatch evidence with fake AT-SPI and KWin only."""
 
 import json
 from types import SimpleNamespace
@@ -118,3 +118,69 @@ def test_reorder_reuse_and_window_deltas(chrome, monkeypatch):  # noqa: F811
         top[key] = value
         assert paste_structure.validated({**evidence, "tops": [top]}) is None
     assert paste_structure.validated({**evidence, "removed": [1] * 25}) is None
+
+
+@pytest.mark.parametrize("mode", ["default", "on-failure", "always", "timeout", "mismatch"])
+def test_success_control_and_wide_focus_path(chrome, monkeypatch, mode):  # noqa: F811
+    from kwin_mcp import paste_structure, post_snapshot, server
+
+    args = (
+        []
+        if mode in {"default", "mismatch"}
+        else ["--paste-snapshot=" + ("always" if mode == "timeout" else mode)]
+    )
+    engine = server.build_server(args).engine
+    field = chrome.field
+    field.name = HOSTILE
+    field.text = "ab"
+    field.states.append("editable")
+    branch = field
+    for _ in range(7):
+        branch = Node(HOSTILE, "panel", children=[branch])
+    branch.parent = chrome.frame
+    chrome.frame.children[:1] = [Node(HOSTILE, "label", parent=chrome.frame) for _ in range(32)] + [
+        branch
+    ]
+    chrome.activate()
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+    released = False
+    captures = []
+    capture = post_snapshot.capture
+
+    def after_release(_):
+        nonlocal released
+        released = True
+        field.text = "abc" if mode == "mismatch" else "axb"
+
+    def observe(request, scan=None):
+        captures.append(released)
+        if mode == "timeout":
+            raise TimeoutError
+        return capture(request, scan)
+
+    monkeypatch.setattr(post_snapshot, "capture", observe)
+    reply, keys = run_paste(chrome, monkeypatch, "release", after_release, engine=engine)
+    assert len(keys) == 4
+    assert reply["dispatch"] == ("uncertain" if mode == "mismatch" else "confirmed")
+    if mode in {"default", "on-failure"}:
+        assert not captures and "post_structure" not in reply and "post_snapshot" not in reply
+        return
+    assert captures == [True]
+    full = reply["post_structure"]
+    assert reply["post_snapshot"] == paste_structure.summary(full)
+    if mode == "timeout":
+        assert full == {"unavailable": True}
+        return
+    assert paste_structure.validated(full) and full["truncated"]
+    assert HOSTILE not in json.dumps(reply)
+    nodes = full["nodes"]
+    entry = next(n for n in nodes if n["role"] == "entry")
+    assert sum(n["top"] == entry["top"] for n in nodes) <= 24
+    for depth in range(8, 0, -1):
+        assert entry["depth"] == depth
+        if depth == 1:
+            assert entry["parent"] == 0
+        else:
+            entry = nodes[entry["parent"] - 1]
+            assert entry["role"] == "panel" and entry["children"] == 1

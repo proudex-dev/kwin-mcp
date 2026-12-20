@@ -266,6 +266,7 @@ class _RefTable:
         self._entries: OrderedDict[str, _RefEntry] = OrderedDict()
         self._counter = 0
         self.paste_baseline: _PasteBaseline | None = None
+        self.paste_scan: tuple[str, str, _WalkLimits] | None = None
         self.paste_guard: tuple[str, str, Callable[[float, str], bool]] | None = None
 
     def __len__(self) -> int:
@@ -1591,7 +1592,9 @@ def _focused_descendants(
                 limits.idle_editors.append(node)
             if "focused" in states:
                 if limits.post_paste_field is not None and len(limits.post_focus) < 16:
-                    limits.post_focus.append((frame, node, states, path[-256:]))
+                    # Keep the root and first eight levels even for very deep trees.
+                    chain = path[:] if depth <= 256 else path[:9] + path[-247:]
+                    limits.post_focus.append((frame, node, states, chain))
                 kind = _focus_kind(node.get_role_name(), states, chromium)
                 hint = (node, depth, kind)
                 if hint in hints:
@@ -2877,8 +2880,10 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     op = request.get("op", "")
     # Only the immediate next worker request can use a completed pre-Ctrl scan.
     pending, _REFS.paste_guard = _REFS.paste_guard, None
+    saved, _REFS.paste_scan = _REFS.paste_scan, None
     if op == "paste_structure":
-        return {"ok": True, "result": post_snapshot.capture(request)}
+        scan = saved[2] if saved and saved[:2] == (request["window_id"], request["ref"]) else None
+        return {"ok": True, "result": post_snapshot.capture(request, scan)}
     if op != "paste_focus" or not request.get("after_paste"):
         _REFS.paste_baseline = None
     if op == "paste_guard":
@@ -2953,6 +2958,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             )
         ):
             result["post_structure"] = post_snapshot.capture(request, diagnostics.scan)
+        elif request.get("retain_scan") and diagnostics.scan is not None and ref is not None:
+            _REFS.paste_scan = (request["window_id"], ref, diagnostics.scan)
         if ref is None:
             return {**result, "reason": diagnostics.reason}
         if diagnostics.text_digest is not None:
