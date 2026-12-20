@@ -467,7 +467,7 @@ def _walk(
                     info = _extract_info(node, depth, None)
                 except Exception:
                     raise ActivationRefusedError("focus_unreadable") from None
-                if "focused" not in info.states or not _paste_input(info.role, info.states):
+                if "focused" not in info.states or _focus_kind(info.role, info.states) != "input":
                     raise ActivationRefusedError("focus_changed")
                 entry = _RefEntry(
                     node, info.role, app_name, depth, app, toplevel, evidence=mapping.evidence
@@ -1421,35 +1421,27 @@ def _collection_focus(frame: Any) -> list[Any] | None:
         return None
 
 
-def _paste_input(role: str, states: list[str]) -> bool:
-    """Ignore only passive structural focus. An overlay always vetoes a paste."""
+def _chromium(app: _AccessibleApp) -> bool:
+    toolkit = getattr(app, "get_toolkit_name", lambda: "")() or ""
+    return toolkit.casefold() in {"chrome", "chromium"}
+
+
+def _focus_kind(role: str, states: list[str], chromium: bool = False) -> str:
+    """Only Chromium's non-editable web documents have proven local focus."""
     role = role.casefold().replace("-", " ").replace("_", " ").strip()
     if not role or role in {"unknown", "invalid"}:
         raise ActivationRefusedError("focus_unreadable")
     if {"dialog", "alert", "popup", "menu"}.intersection(role.split()) or role == "pop up":
         raise ActivationRefusedError("activation_conflict")
     if "editable" in states or role in TEXT_INPUT_ROLES:
-        return True
-    # Chromium keeps document-local focus even in an inactive frame. Do
-    # not discard an editable document or the descendants of any container.
-    if role in {
-        "panel",
-        "section",
-        "grouping",
-        "scroll pane",
-        "document",
-        "document frame",
-        "document web",
-        "document text",
-        "document email",
-        "document spreadsheet",
-        "document presentation",
-    }:
-        return False
-    raise ActivationRefusedError("activation_conflict")
+        return "input"
+    if chromium and role == "document web":
+        return "local"
+    # Even a single non-input focus excludes a frame during preparation.
+    return "other"
 
 
-def _focus_hints(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int, bool]]:
+def _focus_hints(frame: Any, limits: _WalkLimits, chromium: bool) -> list[tuple[Any, int, str]]:
     """Verified positives can veto a paste early, never prove uniqueness."""
     matches = _collection_focus(frame) or []
     if time.monotonic() >= limits.deadline or len(matches) > 2:
@@ -1463,8 +1455,8 @@ def _focus_hints(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int, bool]]
         states = _fresh_states(match)
         if "focused" not in states:
             raise ActivationRefusedError("focus_unreadable")
-        is_input = _paste_input(match.get_role_name(), states)
-        if is_input and any(other_input for _, _, other_input in hints):
+        kind = _focus_kind(match.get_role_name(), states, chromium)
+        if kind != "local" and any(other != "local" for _, _, other in hints):
             raise ActivationRefusedError("multiple_focused")
         node, depth = match, 1
         while node != frame:
@@ -1474,18 +1466,18 @@ def _focus_hints(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int, bool]]
             if node is None:
                 raise ActivationRefusedError("focus_unreadable")
             depth += 1
-        hints.append((match, depth, is_input))
+        hints.append((match, depth, kind))
     return hints
 
 
-def _focused_descendants(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int]]:
-    """Find focused inputs, proving absence and uniqueness by a bounded walk."""
+def _focused_descendants(frame: Any, limits: _WalkLimits, chromium: bool) -> list[tuple[Any, int]]:
+    """Count competing focus even when it cannot itself receive paste."""
     if not limits.admit() or "focused" in _fresh_states(frame):
         raise ActivationRefusedError("focus_unreadable")
 
     # Chrome can return no matches even for a focused entry. A partial
     # response must not hide another input or a focused dialog either.
-    hints = _focus_hints(frame, limits)
+    hints = _focus_hints(frame, limits, chromium)
     pending = [(frame, 1)]
     found = []
     while pending:
@@ -1495,11 +1487,11 @@ def _focused_descendants(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int
                 raise ActivationRefusedError("focus_unreadable")
             states = _fresh_states(node)
             if "focused" in states:
-                is_input = _paste_input(node.get_role_name(), states)
-                hint = (node, depth, is_input)
+                kind = _focus_kind(node.get_role_name(), states, chromium)
+                hint = (node, depth, kind)
                 if hint in hints:
                     hints.remove(hint)
-                if is_input:
+                if kind != "local":
                     found.append((node, depth))
                     if len(found) > 1:
                         raise ActivationRefusedError("multiple_focused")
@@ -1610,10 +1602,12 @@ def _prepare_activation(
         if event_only and from_peer:
             _ACTIVATION.switch_required_for = target
             return False
+        chromium = _chromium(app)
         candidates = [
             frame
             for frame in matching
-            if "active" not in _fresh_states(frame) and not _focused_descendants(frame, limits)
+            if "active" not in _fresh_states(frame)
+            and not _focused_descendants(frame, limits, chromium)
         ]
         if event_only and len(candidates) != len(matching):
             _ACTIVATION.switch_required_for = target
@@ -1769,16 +1763,19 @@ def _active_paste_mapping(
     return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
 
 
-def _bind_paste_focus(mapping: _WindowMapping, frame: Any, limits: _WalkLimits | None) -> None:
+def _bind_paste_focus(
+    app: _AccessibleApp, mapping: _WindowMapping, frame: Any, limits: _WalkLimits | None
+) -> None:
     """Only select a field after independent window mapping, also on ref rechecks."""
     if limits is None:
         limits = _WalkLimits(time_budget_s=1.5)
         limits.start()
+    chromium = _chromium(app)
     candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
     focused = [
         (top, node, depth)
         for top in candidates
-        for node, depth in _focused_descendants(top, limits)
+        for node, depth in _focused_descendants(top, limits, chromium)
     ]
     if not focused:
         raise ActivationRefusedError("focus_not_reported")
@@ -1803,7 +1800,7 @@ def _bind_paste_focus(mapping: _WindowMapping, frame: Any, limits: _WalkLimits |
             return (
                 node == frame
                 and "focused" in states
-                and _paste_input(field_node.get_role_name(), states)
+                and _focus_kind(field_node.get_role_name(), states, chromium) == "input"
                 and (verify_frame is None or verify_frame(after))
             )
         except Exception:
@@ -1896,7 +1893,7 @@ def _resolve_app(
             if [w["id"] for w in kwin if w["active"]] != [paste_window]:
                 raise ActivationRefusedError("activation_conflict")
             try:
-                _bind_paste_focus(mapping, frame, limits)
+                _bind_paste_focus(app, mapping, frame, limits)
             except ActivationRefusedError:
                 raise
             except Exception:

@@ -195,6 +195,7 @@ def test_ordinary_paste_rechecks_unique_input(monkeypatch, single, change):
     doc = Node("", "document web", children=[field], states=["focused"])
     frame = Node("A", "frame", RECT, [doc])
     app = Node("", "application", children=[frame], pid=42)
+    monkeypatch.setattr(app, "get_toolkit_name", lambda: "Chromium", raising=False)
     windows = [kwin_window(42, "target", "A", list(RECT), active=True)]
     if not single:
         app.children.append(Node("B", "frame", RECT, parent=app))
@@ -249,3 +250,16 @@ def test_unique_replacement_cannot_reuse_still_focused_ref(ordinary):
     replacement = Node("", "entry", states=["focused"], parent=ordinary.frame)
     ordinary.frame.children[:] = [replacement]
     assert paste_focus({**TARGET, "ref": ref}) is None
+
+
+@pytest.mark.parametrize("toolkit", ["Qt", "GTK", "Gecko", "unknown", None, "Chrome", "Chromium"])
+@pytest.mark.parametrize("role", ["document web", "document", "panel", "section"])
+def test_only_chromium_web_documents_allow_concurrent_focus(ordinary, monkeypatch, toolkit, role):
+    monkeypatch.setattr(ordinary.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    ref = paste_focus(TARGET)
+    assert ref
+    frame = ordinary.frame
+    frame.children.append(Node("", role, states=["focused"], parent=frame))
+    allowed = toolkit in ("Chrome", "Chromium") and role == "document web"
+    assert bool(paste_focus({**TARGET, "ref": ref})) == allowed
+    assert bool(paste_focus(TARGET)) == allowed

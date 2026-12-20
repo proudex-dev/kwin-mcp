@@ -817,3 +817,26 @@ def test_collection_hit_missing_from_walk_refuses(twins, monkeypatch):
         twins, monkeypatch, lambda frame, *_: [detached] if frame is twins.frame else []
     )
     assert worker("paste_focus")["reason"] == "focus_unreadable"
+
+
+@pytest.mark.parametrize("toolkit", ["Qt", "GTK", "gtk+", "Gecko", "unknown", None])
+@pytest.mark.parametrize("role", ["document-web", "panel"])
+def test_structural_focus_excludes_preparation_candidate(twins, monkeypatch, toolkit, role):
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    add_focus(twins.peer, role)
+    prepared = worker("prepare_activation")["result"]
+    if toolkit in ("Qt", "GTK", "gtk+"):
+        assert prepared and ax._ACTIVATION.candidates == [twins.frame]
+    else:
+        assert not prepared and not ax._ACTIVATION.target
+
+
+@pytest.mark.parametrize("toolkit", ["Qt", "GTK", "gtk+", "Gecko", "unknown", None])
+def test_structural_focus_in_peer_blocks_input(twins, monkeypatch, toolkit):
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    twins.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref
+    add_focus(twins.peer, "document web")
+    assert worker("paste_focus", ref=ref)["result"] is None
+    assert worker("paste_focus")["result"] is None

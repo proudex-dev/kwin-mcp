@@ -76,9 +76,10 @@ counts on any document or editor. Text, entry, password text, edit bar and
 paragraph roles also count without that state. A focused dialog, popup, menu
 or competing control blocks paste.
 
-Chrome can retain focus on non-editable documents in inactive windows.
-The worker ignores passive document and container focus for field selection
-and keeps searching their children. Collection positives can expose conflicts
+Only the Chrome and Chromium toolkits can retain non-editable `document web`
+focus without competing with the input. The worker still checks their children.
+Every other structural focus counts during preparation and field selection.
+Collection positives can expose conflicts
 early. Even an apparently valid match may omit another input, and an empty
 result may miss the entire focus set. Preparation, binding and each recheck
 before Ctrl and V therefore use a bounded walk before accepting a frame.
