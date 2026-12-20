@@ -264,7 +264,7 @@ def test_unsupported_relationship_refusal_x11_group_script_reply(
     )
     sent: list[str] = []
 
-    def _run(js_source: str, timeout: float = 5.0) -> str:
+    def _run(js_source: str, timeout: float = 5.0, **kwargs) -> str:
         del timeout
         sent.append(js_source)
         return next(replies)

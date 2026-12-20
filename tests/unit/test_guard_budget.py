@@ -90,7 +90,8 @@ def test_worker_reads_one_complete_snapshot_with_remaining_budget(monkeypatch, d
     calls = []
     monkeypatch.setattr(core.time, "monotonic", lambda: 0.875)
 
-    def report(script, timeout):
+    def report(script, timeout, *, read_only):
+        assert read_only
         calls.append(timeout)
         assert all(name in script for name in ("currentDesktop", "activeWindow", "windowList"))
         return json.dumps(
