@@ -339,6 +339,10 @@ class _WalkLimits:
     paste_guard: Callable[[float, str], bool] | None = None
     idle_editors: list[Any] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if not valid_deadline(self.deadline) or not valid_deadline(self.time_budget_s):
+            raise ValueError("Invalid walk deadline")
+
     def start(self) -> None:
         """Reset the counters and start the clock for a new walk."""
         self.visited, self.truncated = 0, ""
@@ -1516,6 +1520,8 @@ def _check_native_ancestors(
     ancestors: Sequence[Any], field_node: Any, states: list[str], qt: bool, deadline: float
 ) -> None:
     """Check from just below the target down to the web content boundary."""
+    if not valid_deadline(deadline):
+        raise ActivationRefusedError("focus_unreadable")
     inline = qt and "editable" in states and field_node.get_role_name() in {"text", "entry"}
     for ancestor in ancestors:
         if time.monotonic() >= deadline:

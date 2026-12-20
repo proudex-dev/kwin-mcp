@@ -64,6 +64,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from kwin_mcp.deadline import valid_deadline
+
 # ---------------------------------------------------------------------------
 # Tunables
 # ---------------------------------------------------------------------------
@@ -598,6 +600,8 @@ class _ClipboardHelper:
         stdin bytes are buffered for the main loop. Wayland events are
         dispatched inline. Sets self._writable for send fds.
         """
+        if not valid_deadline(deadline):
+            raise _AbortError("Invalid clipboard deadline")
         wl = self._wl.lib
         self._writable = set()
         while True:

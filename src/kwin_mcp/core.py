@@ -711,6 +711,8 @@ class AutomationEngine:
     def _atspi_read(
         self, proc: subprocess.Popen[bytes], deadline: float, heartbeat: Callable[[], None] | None
     ) -> dict[str, Any]:
+        if not valid_deadline(deadline):
+            raise TimeoutError
         stdout = proc.stdout
         assert stdout is not None
         fd = stdout.fileno()
@@ -1736,6 +1738,8 @@ class AutomationEngine:
     def _prepare_activation(
         self, target: str, deadline: float, expected: list[str | None] | None = None
     ) -> bool:
+        if not valid_deadline(deadline):
+            return False
         # A missing accessibility bus must not prevent ordinary window activation.
         timeout = min(2.0, deadline - time.monotonic())
         if timeout <= 0:
@@ -1755,6 +1759,8 @@ class AutomationEngine:
         return False
 
     def _confirm_activation(self, target: str, result: dict[str, Any], deadline: float) -> None:
+        if not valid_deadline(deadline):
+            return
         timeout = min(2.0, deadline - time.monotonic())
         if timeout > 0 and result.get("transitioned") is True and "activated_at" in result:
             with contextlib.suppress(RuntimeError):
