@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import gi
 
+from kwin_mcp.editable_text import TEXT_INPUT_ROLES
 from kwin_mcp.models import (
     DEFAULT_MAX_NODES,
     DEFAULT_TEXT_MAX_CHARS,
@@ -460,13 +461,13 @@ def _walk(
             continue
         for toplevel, mapping in selected:
             if mapping.focused is not None:
-                # The identical-frame path has already scanned every matching subtree.
+                # Paste mapping has already scanned every matching subtree.
                 node, depth = mapping.focused
                 try:
                     info = _extract_info(node, depth, None)
                 except Exception:
                     raise ActivationRefusedError("focus_unreadable") from None
-                if "focused" not in info.states:
+                if "focused" not in info.states or not _paste_input(info.role, info.states):
                     raise ActivationRefusedError("focus_changed")
                 entry = _RefEntry(
                     node, info.role, app_name, depth, app, toplevel, evidence=mapping.evidence
@@ -1420,55 +1421,100 @@ def _collection_focus(frame: Any) -> list[Any] | None:
         return None
 
 
-def _focused_descendants(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int]]:
-    """Check focused state and ancestry even when the toolkit searches the tree."""
-    if not limits.admit():
-        raise ActivationRefusedError("walk_truncated")
-    if "focused" in _fresh_states(frame):
+def _paste_input(role: str, states: list[str]) -> bool:
+    """Ignore only passive structural focus. An overlay always vetoes a paste."""
+    role = role.casefold().replace("-", " ").replace("_", " ").strip()
+    if not role or role in {"unknown", "invalid"}:
         raise ActivationRefusedError("focus_unreadable")
-    matches = _collection_focus(frame)
-    if time.monotonic() >= limits.deadline:
-        raise ActivationRefusedError("walk_truncated")
-    if matches is not None:
-        if not matches:
-            return []
-        if len(matches) != 1:
-            raise ActivationRefusedError("multiple_focused")
-        node = matches[0]
-        if node == frame or "focused" not in _fresh_states(node):
-            raise ActivationRefusedError("focus_unreadable")
-        depth = 1
-        while node != frame:
-            if not limits.admit():
-                raise ActivationRefusedError("walk_truncated")
-            node = node.get_parent()
-            depth += 1
-            if node is None or depth > 256:
-                raise ActivationRefusedError("focus_unreadable")
-        return [(matches[0], depth)]
+    if {"dialog", "alert", "popup", "menu"}.intersection(role.split()) or role == "pop up":
+        raise ActivationRefusedError("activation_conflict")
+    if "editable" in states or role in TEXT_INPUT_ROLES:
+        return True
+    # Chromium keeps document-local focus even in an inactive frame. Do
+    # not discard an editable document or the descendants of any container.
+    if role in {
+        "panel",
+        "section",
+        "grouping",
+        "scroll pane",
+        "document",
+        "document frame",
+        "document web",
+        "document text",
+        "document email",
+        "document spreadsheet",
+        "document presentation",
+    }:
+        return False
+    raise ActivationRefusedError("activation_conflict")
 
+
+def _focus_hints(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int, bool]]:
+    """Verified positives can veto a paste early, never prove uniqueness."""
+    matches = _collection_focus(frame) or []
+    if time.monotonic() >= limits.deadline or len(matches) > 2:
+        raise ActivationRefusedError("focus_unreadable")
+    if len(matches) == 2 and matches[0] == matches[1]:
+        raise ActivationRefusedError("multiple_focused")
+    hints = []
+    for match in matches:
+        if match == frame or not limits.admit():
+            raise ActivationRefusedError("focus_unreadable")
+        states = _fresh_states(match)
+        if "focused" not in states:
+            raise ActivationRefusedError("focus_unreadable")
+        is_input = _paste_input(match.get_role_name(), states)
+        if is_input and any(other_input for _, _, other_input in hints):
+            raise ActivationRefusedError("multiple_focused")
+        node, depth = match, 1
+        while node != frame:
+            if depth >= 256 or not limits.admit():
+                raise ActivationRefusedError("focus_unreadable")
+            node = node.get_parent()
+            if node is None:
+                raise ActivationRefusedError("focus_unreadable")
+            depth += 1
+        hints.append((match, depth, is_input))
+    return hints
+
+
+def _focused_descendants(frame: Any, limits: _WalkLimits) -> list[tuple[Any, int]]:
+    """Find focused inputs, proving absence and uniqueness by a bounded walk."""
+    if not limits.admit() or "focused" in _fresh_states(frame):
+        raise ActivationRefusedError("focus_unreadable")
+
+    # Chrome can return no matches even for a focused entry. A partial
+    # response must not hide another input or a focused dialog either.
+    hints = _focus_hints(frame, limits)
     pending = [(frame, 1)]
     found = []
     while pending:
         node, depth = pending.pop()
-        if depth > 1 and not limits.admit():
-            raise ActivationRefusedError("walk_truncated")
-        if depth > 1 and "focused" in _fresh_states(node):
-            found.append((node, depth))
-            if len(found) > 1:
-                raise ActivationRefusedError("multiple_focused")
+        if depth > 1:
+            if not limits.admit():
+                raise ActivationRefusedError("focus_unreadable")
+            states = _fresh_states(node)
+            if "focused" in states:
+                is_input = _paste_input(node.get_role_name(), states)
+                hint = (node, depth, is_input)
+                if hint in hints:
+                    hints.remove(hint)
+                if is_input:
+                    found.append((node, depth))
+                    if len(found) > 1:
+                        raise ActivationRefusedError("multiple_focused")
         count = node.get_child_count()
-        if count < 0:
+        if count < 0 or count + len(pending) + limits.visited > limits.max_nodes:
             raise ActivationRefusedError("focus_unreadable")
-        if count + len(pending) + limits.visited > limits.max_nodes:
-            raise ActivationRefusedError("walk_truncated")
         for index in range(count):
             if time.monotonic() >= limits.deadline:
-                raise ActivationRefusedError("walk_truncated")
+                raise ActivationRefusedError("focus_unreadable")
             child = node.get_child_at_index(index)
             if child is None:
                 raise ActivationRefusedError("focus_unreadable")
             pending.append((child, depth + 1))
+    if hints or time.monotonic() >= limits.deadline:
+        raise ActivationRefusedError("focus_unreadable")
     return found
 
 
@@ -1591,7 +1637,6 @@ def _identical_paste_mapping(
     children: list[Any],
     window: KWinWindow,
     candidates: list[Any],
-    limits: _WalkLimits | None,
 ) -> tuple[int, _WindowMapping]:
     target = window["id"]
 
@@ -1629,35 +1674,13 @@ def _identical_paste_mapping(
             raise ActivationRefusedError("frame_changed")
 
     check_frames(children)
-    if limits is None:
-        limits = _WalkLimits(time_budget_s=1.5)
-        limits.start()
-    focused = [
-        (top, node, depth)
-        for top in candidates
-        for node, depth in _focused_descendants(top, limits)
-    ]
-    if not focused:
-        raise ActivationRefusedError("focus_not_reported")
-    if len(focused) != 1:
-        raise ActivationRefusedError("multiple_focused")
-    owner, field_node, depth = focused[0]
-    if owner != frame:
-        raise ActivationRefusedError("activation_mismatch")
 
     def verify(after: list[KWinWindow]) -> bool:
         try:
             if [w["id"] for w in after if w["active"]] != [target]:
                 return False
             check_frames(_toplevels(app))
-            node = field_node
-            for _ in range(depth - 1):
-                node = node.get_parent()
-            return (
-                node == frame
-                and "focused" in _fresh_states(field_node)
-                and current_evidence() == evidence
-            )
+            return current_evidence() == evidence
         except Exception:
             return False
 
@@ -1668,7 +1691,6 @@ def _identical_paste_mapping(
         anchor=anchor,
         verify_active=verify,
         evidence=evidence,
-        focused=(field_node, depth),
     )
     return children.index(frame), binding
 
@@ -1679,7 +1701,6 @@ def _active_paste_mapping(
     children: list[_AccessibleTopLevel | None],
     kwin: list[KWinWindow],
     target: str,
-    limits: _WalkLimits | None,
 ) -> tuple[int, _WindowMapping] | None:
     """Disambiguate only a paste into the independently active frame on both buses.
 
@@ -1711,7 +1732,7 @@ def _active_paste_mapping(
         for f in candidates
     ):
         try:
-            return _identical_paste_mapping(app, pids, children, active[0], candidates, limits)
+            return _identical_paste_mapping(app, pids, children, active[0], candidates)
         except ActivationRefusedError:
             raise
         except Exception:
@@ -1746,6 +1767,50 @@ def _active_paste_mapping(
             return False
 
     return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
+
+
+def _bind_paste_focus(mapping: _WindowMapping, frame: Any, limits: _WalkLimits | None) -> None:
+    """Only select a field after independent window mapping, also on ref rechecks."""
+    if limits is None:
+        limits = _WalkLimits(time_budget_s=1.5)
+        limits.start()
+    candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
+    focused = [
+        (top, node, depth)
+        for top in candidates
+        for node, depth in _focused_descendants(top, limits)
+    ]
+    if not focused:
+        raise ActivationRefusedError("focus_not_reported")
+    if len(focused) != 1:
+        raise ActivationRefusedError("multiple_focused")
+    owner, field_node, depth = focused[0]
+    if owner != frame:
+        raise ActivationRefusedError("activation_conflict")
+
+    verify_frame = mapping.verify_active
+    assert mapping.window is not None
+    target = mapping.window["id"]
+
+    def verify(after: list[KWinWindow]) -> bool:
+        try:
+            if [w["id"] for w in after if w["active"]] != [target]:
+                return False
+            node = field_node
+            for _ in range(depth - 1):
+                node = node.get_parent()
+            states = _fresh_states(field_node)
+            return (
+                node == frame
+                and "focused" in states
+                and _paste_input(field_node.get_role_name(), states)
+                and (verify_frame is None or verify_frame(after))
+            )
+        except Exception:
+            return False
+
+    mapping.focused = field_node, depth
+    mapping.verify_active = verify
 
 
 def _resolve_app(
@@ -1818,11 +1883,24 @@ def _resolve_app(
         # A missing caption match or duplicate claim alone is not a tie to break.
         if paste_window is None or not any(m.reason == "ambiguous" for m in mappings):
             return pids, mappings, children
-        binding = _active_paste_mapping(app, pids, children, kwin, paste_window, limits)
+        binding = _active_paste_mapping(app, pids, children, kwin, paste_window)
         if binding is None:
             return pids, mappings, children
         index, active_mapping = binding
         mappings[index] = active_mapping
+
+    if paste_window is not None:
+        for frame, mapping in zip(children, mappings, strict=True):
+            if mapping.window is None or mapping.window["id"] != paste_window:
+                continue
+            if [w["id"] for w in kwin if w["active"]] != [paste_window]:
+                raise ActivationRefusedError("activation_conflict")
+            try:
+                _bind_paste_focus(mapping, frame, limits)
+            except ActivationRefusedError:
+                raise
+            except Exception:
+                raise ActivationRefusedError("focus_unreadable") from None
 
     for mapping in mappings:
         if mapping.window is not None and mapping.rect is not None and mapping.anchor:

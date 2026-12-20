@@ -166,7 +166,7 @@ def test_large_tree_keeps_a_finite_full_walk(browser, monkeypatch, seconds_per_n
         "ambiguous_frames",
         "focus_not_reported",
         "multiple_focused",
-        "walk_truncated",
+        "focus_unreadable",
     ],
 )
 def test_worker_reports_only_a_fixed_reason(browser, reason):
@@ -181,8 +181,44 @@ def test_worker_reports_only_a_fixed_reason(browser, reason):
     elif reason == "focus_not_reported":
         field.states.clear()
     elif reason == "multiple_focused":
-        frame.children.append(Node("", states=["focused"]))
+        frame.children.append(Node("", "entry", states=["focused"]))
     else:
         frame.children.extend(Node("") for _ in range(20000))
     reply = accessibility._handle_request({"op": "paste_focus", **TARGET})
     assert reply == {"ok": True, "result": None, "reason": reason}
+
+
+@pytest.mark.parametrize("single", [True, False])
+@pytest.mark.parametrize("change", ["dialog", "second", "unreadable", "moved", "inactive"])
+def test_ordinary_paste_rechecks_unique_input(monkeypatch, single, change):
+    field = Node("", "entry", states=["focused"])
+    doc = Node("", "document web", children=[field], states=["focused"])
+    frame = Node("A", "frame", RECT, [doc])
+    app = Node("", "application", children=[frame], pid=42)
+    windows = [kwin_window(42, "target", "A", list(RECT), active=True)]
+    if not single:
+        app.children.append(Node("B", "frame", RECT, parent=app))
+        windows.append(kwin_window(42, "peer", "B", list(RECT)))
+    install(monkeypatch, [app], windows)
+    ref = paste_focus(TARGET)
+    assert ref and accessibility._REFS.resolve(ref).accessible is field
+    assert paste_focus({**TARGET, "ref": ref}) == ref
+    if change == "dialog":
+        frame.children.append(Node("", "dialog", states=["focused"], parent=frame))
+    elif change == "second":
+        doc.states.append("editable")
+    elif change == "unreadable":
+        monkeypatch.setattr(frame, "get_child_at_index", lambda _: None)
+    elif change == "inactive":
+        windows[0]["active"] = False
+    else:
+        field.parent = app
+    assert paste_focus({**TARGET, "ref": ref}) is None
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("role", ["button", "document web", "panel", "dialog"])
+def test_non_input_cannot_be_a_paste_target(browser, role):
+    *_, field = browser
+    field.role = role
+    assert paste_focus(TARGET) is None

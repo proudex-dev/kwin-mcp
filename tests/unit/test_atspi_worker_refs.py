@@ -50,7 +50,7 @@ def test_worker_query_ref_is_shared_with_text_operations(
             Atspi.Text.get_character_count = _text_count
             Atspi.Text.get_text = _text_slice
             Atspi.EditableText.set_text_contents = replace
-            window = kwin_window(1, "fixture-window", "Fixture", [0, 0, 100, 50])
+            window = kwin_window(1, "fixture-window", "Fixture", [0, 0, 100, 50], active=True)
             geometry.collect_windows = lambda: [window]
             """
         ),

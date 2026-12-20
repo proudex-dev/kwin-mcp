@@ -21,7 +21,7 @@ def worker(op, **fields):
 @pytest.fixture
 def twins(monkeypatch):
     field = Node("", "entry")
-    peer_field = Node("", "document web")
+    peer_field = Node("", "document web", states=["editable"])
     frame = Node("Shared", "frame", RECT, [field])
     peer = Node("Shared", "frame", RECT, [peer_field])
     app = Node("", "application", children=[peer, frame], pid=42)
@@ -87,7 +87,7 @@ def test_event_and_unique_focused_descendant_only_authorize_paste(twins, kind):
         ("early", "activation_missing"),
         ("expired", "activation_expired"),
         ("late", "activation_expired"),
-        ("peer", "activation_mismatch"),
+        ("peer", "activation_conflict"),
         ("both", "multiple_focused"),
         ("none", "focus_not_reported"),
         ("aba", "activation_conflict"),
@@ -210,8 +210,9 @@ def test_flatpak_proxy_uses_only_instance_pids(twins, monkeypatch, tmp_path):
     assert worker("paste_focus", ref=ref)["result"] is None
 
 
-def test_focus_moves_after_ctrl_and_v_is_never_pressed(twins, monkeypatch):
-    twins.activate()
+@pytest.mark.parametrize("change", ["move", "second", "popup"])
+def test_focus_moves_after_ctrl_and_v_is_never_pressed(chrome, monkeypatch, change):
+    chrome.activate()
     engine = AutomationEngine()
     keys = []
     ctrl, _ = inputs.chord_keycodes("ctrl+v")
@@ -219,8 +220,12 @@ def test_focus_moves_after_ctrl_and_v_is_never_pressed(twins, monkeypatch):
     def emit(_device, code, state):
         keys.append((code, state))
         if state:
-            twins.field.states.clear()
-            twins.peer_field.states.append("focused")
+            if change == "popup":
+                add_focus(chrome.frame, "popup menu")
+            else:
+                if change == "move":
+                    chrome.field.states.clear()
+                chrome.peer_field.states.append("focused")
 
     inp = object.__new__(inputs.InputBackend)
     client = SimpleNamespace(
@@ -394,17 +399,8 @@ def test_collection_two_matches_in_one_frame_refused(twins, monkeypatch):
     assert worker("paste_focus") == {"ok": True, "result": None, "reason": "multiple_focused"}
 
 
-def test_large_tree_uses_one_collection_query_per_frame_per_check(twins, monkeypatch):
-    calls = []
-
-    def match(frame, rule, order, count, traverse):
-        calls.append(frame)
-        assert rule[0] == ["focused"] and rule[1] == "all"
-        assert order == "canonical" and count == 2 and traverse
-        twins.now += 0.005
-        return [child for child in frame.children if "focused" in child.states]
-
-    install_collection(twins, monkeypatch, match)
+def test_empty_collection_cannot_skip_a_slow_preparation_walk(twins, monkeypatch):
+    install_collection(twins, monkeypatch, lambda *_: [])
     original = Node.get_state_set
 
     def slow(node):
@@ -414,20 +410,113 @@ def test_large_tree_uses_one_collection_query_per_frame_per_check(twins, monkeyp
     monkeypatch.setattr(Node, "get_state_set", slow)
     for frame in (twins.frame, twins.peer):
         frame.children.extend(Node("") for _ in range(2600))
-    start = twins.now
-    assert worker("prepare_activation")["result"]
-    assert twins.now - start < 0.1
-    assert calls == [twins.peer, twins.frame]
-    twins.activate()
+    assert not worker("prepare_activation")["result"]
+    assert 11 <= twins.now < 11.01
+    assert not ax._ACTIVATION.target
+
+
+def add_focus(frame, role, *states):
+    child = Node("", role, states=["focused", *states], parent=frame)
+    frame.children.append(child)
+    return child
+
+
+@pytest.fixture
+def chrome(twins, monkeypatch):
+    monkeypatch.setattr(twins.app, "get_toolkit_name", lambda: "Chrome", raising=False)
+    install_collection(twins, monkeypatch, lambda *_: [])
+    for frame in (twins.frame, twins.peer):
+        add_focus(frame, "document web")
+        add_focus(frame, "document-web")
+    # A different top-level is outside the set of candidate frames.
+    twins.app.children.append(Node("", "dialog", states=["focused"], parent=twins.app))
+    return twins
+
+
+@pytest.mark.parametrize("role", ["entry", "document web", "document-web", "section"])
+def test_empty_collection_with_persistent_document_focus(chrome, role):
+    chrome.field.role = role
+    if role != "entry":
+        chrome.field.states.append("editable")
+    chrome.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref and ax._REFS.resolve(ref).accessible is chrome.field
+    assert worker("paste_focus", ref=ref)["result"] == ref
+    if role != "entry":
+        chrome.field.states.remove("editable")
+        assert worker("paste_focus", ref=ref)["result"] is None
+
+
+@pytest.mark.parametrize("where", ["frame", "peer"])
+def test_empty_collection_cannot_hide_existing_input_before_activation(chrome, where):
+    add_focus(getattr(chrome, where), "entry")
+    assert not worker("prepare_activation")["result"]
+    assert not ax._ACTIVATION.target
+
+
+@pytest.mark.parametrize("where", ["frame", "peer"])
+@pytest.mark.parametrize("role", ["entry", "document web"])
+def test_second_input_blocks_binding_and_recheck(chrome, where, role):
+    chrome.activate()
     ref = worker("paste_focus")["result"]
     assert ref
-    for _ in range(2):
-        start = twins.now
-        assert worker("paste_focus", ref=ref)["result"] == ref
-        assert twins.now - start < 0.1
-    assert calls == [twins.peer, twins.frame] * 5
-    twins.peer_field.states.append("focused")
-    assert worker("paste_focus", ref=ref)["result"] is None
+    add_focus(getattr(chrome, where), role, "editable")
+    assert worker("paste_focus")["reason"] == "multiple_focused"
+    assert worker("paste_focus", ref=ref)["reason"] == "multiple_focused"
+
+
+@pytest.mark.parametrize("role", ["dialog", "popup", "popup-menu", "menu", "menu item"])
+def test_focused_overlay_vetoes_the_evidence_frame(chrome, role):
+    chrome.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref
+    add_focus(chrome.frame, role)
+    assert worker("paste_focus")["reason"] == "activation_conflict"
+    assert worker("paste_focus", ref=ref)["reason"] == "activation_conflict"
+
+
+def test_document_focus_does_not_authorize_a_peer_input(chrome):
+    chrome.activate()
+    chrome.field.states.remove("focused")
+    assert worker("paste_focus")["reason"] == "focus_not_reported"
+    chrome.peer_field.states.append("focused")
+    assert worker("paste_focus")["reason"] == "activation_conflict"
+
+
+@pytest.mark.parametrize("fault", ["missing_child", "truncated", "defunct", "late"])
+def test_incomplete_peer_census_with_empty_collection_refuses(chrome, fault, monkeypatch):
+    chrome.activate()
+    if fault == "missing_child":
+        chrome.peer.children.append(None)
+    elif fault == "truncated":
+        monkeypatch.setattr(chrome.peer, "get_child_count", lambda: 20001)
+    elif fault == "defunct":
+        chrome.peer_field.states.append("defunct")
+    else:
+
+        def late_count():
+            chrome.now += 9
+            return 0
+
+        monkeypatch.setattr(chrome.field, "get_child_count", late_count)
+    assert worker("paste_focus") == {"ok": True, "result": None, "reason": "focus_unreadable"}
+
+
+@pytest.mark.parametrize("hidden", ["entry", "dialog"])
+def test_partial_positive_cannot_mask_a_conflict(chrome, monkeypatch, hidden):
+    chrome.activate()
+    install_collection(
+        chrome, monkeypatch, lambda frame, *_: [chrome.field] if frame is chrome.frame else []
+    )
+    add_focus(chrome.frame, hidden)
+    assert worker("paste_focus")["result"] is None
+
+
+def test_positive_documents_cannot_hide_an_editor(chrome, monkeypatch):
+    chrome.activate()
+    install_collection(chrome, monkeypatch, lambda frame, *_: frame.children[-2:])
+    ref = worker("paste_focus")["result"]
+    assert ref and ax._REFS.resolve(ref).accessible is chrome.field
 
 
 def test_slow_fallback_stops_at_prepare_deadline(twins, monkeypatch):
@@ -647,3 +736,75 @@ def test_gateway_activation_feeds_paste_only_with_consistent_prestate(twins, mon
     else:
         ref = worker("paste_focus")["result"]
         assert ref and worker("paste_focus", ref=ref)["result"] == ref
+
+
+def test_collection_cannot_supply_a_foreign_document(chrome, monkeypatch):
+    chrome.activate()
+    doc = chrome.frame.children[-1]
+    doc.parent = chrome.peer
+    install_collection(chrome, monkeypatch, lambda f, *_: [doc] if f is chrome.frame else [])
+    assert worker("paste_focus")["reason"] == "focus_unreadable"
+
+
+def test_collection_conflict_short_circuits_the_walk(twins, monkeypatch):
+    twins.activate()
+    extra = add_focus(twins.frame, "entry")
+    install_collection(
+        twins, monkeypatch, lambda f, *_: [twins.field, extra] if f is twins.frame else []
+    )
+    monkeypatch.setattr(twins.frame, "get_child_count", lambda: pytest.fail("walked"))
+    assert worker("paste_focus")["reason"] == "multiple_focused"
+
+
+@pytest.mark.parametrize("role", ["text", "password text", "edit bar", "paragraph"])
+def test_accepted_text_roles_count_even_without_editable_state(chrome, role):
+    chrome.field.role = role
+    chrome.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref and ax._REFS.resolve(ref).accessible is chrome.field
+    add_focus(chrome.peer, role)
+    assert worker("paste_focus", ref=ref)["reason"] == "multiple_focused"
+
+
+def test_document_only_peer_switch_still_needs_a_distinct_start(chrome):
+    # No editable prestate to mask a missing peer-switch barrier.
+    chrome.windows[0]["active"] = True
+    prepared = worker("prepare_activation")["result"]
+    chrome.windows[0]["active"] = False
+    chrome.windows[1]["active"] = True
+    chrome.now = 11.1
+    chrome.emit(chrome.peer, "window:deactivate")
+    chrome.emit(chrome.frame)
+    chrome.field.states.append("focused")
+    if prepared:
+        worker("confirm_activation", activated_at=11.0)
+    assert worker("paste_focus")["reason"] == "activation_switch_required"
+    assert not prepared
+
+
+def test_each_check_queries_both_candidates_and_walks_to_the_entry(chrome, monkeypatch):
+    calls = []
+
+    def match(frame, rule, order, count, traverse):
+        calls.append((frame, rule[0], rule[1], order, count, traverse))
+        return []
+
+    install_collection(chrome, monkeypatch, match)
+    branch = chrome.field
+    for _ in range(6):
+        branch = Node("", children=[branch])
+    chrome.frame.children[0] = branch
+    branch.parent = chrome.frame
+    chrome.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref and ax._REFS.resolve(ref).depth == 8
+    for _ in range(2):
+        assert worker("paste_focus", ref=ref)["result"] == ref
+    assert (
+        calls
+        == [
+            (frame, ["focused"], "all", "canonical", 2, True)
+            for frame in (chrome.peer, chrome.frame)
+        ]
+        * 4
+    )

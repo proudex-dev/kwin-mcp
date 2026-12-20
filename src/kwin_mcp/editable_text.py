@@ -11,6 +11,7 @@ from kwin_mcp.paste_activation import ActivationRefusedError
 MAX_BYTES = 1024 * 1024
 READ_CHARS = 32768
 PASTE_WALK_S = 8.0
+TEXT_INPUT_ROLES = frozenset({"text", "entry", "password text", "edit bar", "paragraph"})
 FOCUS_REASONS = frozenset(
     {
         "focus_ref_stale",
@@ -75,7 +76,7 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
         else:
             return ref
         return None
-    # Scan the whole frame to detect a second focused node. Leave IPC headroom
+    # Scan all candidate frames for competing inputs. Leave IPC headroom
     # for the stability snapshot and returning a refusal before the caller times out.
     budget = PASTE_WALK_S
     if "deadline" in request:
@@ -88,12 +89,12 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
         return None
     report.visited, report.truncated = limits.visited, limits.truncated
     report.focused, report.unreadable = len(focused), limits.unreadable
-    if limits.truncated:
-        report.reason = "walk_truncated"
+    if limits.truncated or limits.unreadable:
+        report.reason = "focus_unreadable"
     elif limits.paste_mapping_error:
         report.reason = limits.paste_mapping_error
     elif not focused:
-        report.reason = "focus_unreadable" if limits.unreadable else "focus_not_reported"
+        report.reason = "focus_not_reported"
     elif len(focused) > 1:
         report.reason = "multiple_focused"
     elif focused[0].info.window_id != window_id:
@@ -124,7 +125,7 @@ def edit(request: dict[str, Any]) -> dict[str, Any]:
     accessible = resolved.entry.accessible
     info = resolved.info
     states = set(info.states)
-    field = info.role.casefold() in {"text", "entry", "password text", "edit bar", "paragraph"}
+    field = info.role.casefold() in TEXT_INPUT_ROLES
     if (
         not field
         or "editable" not in states
