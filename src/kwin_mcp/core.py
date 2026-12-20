@@ -2411,9 +2411,10 @@ class AutomationEngine:
 
         expected: str | None = None
         observed: str | None = None
+        post_detail = ""
 
         def focus_ref(ref: str | None, *, after: bool = False) -> str | None:
-            nonlocal reason, expected, observed
+            nonlocal reason, expected, observed, post_detail
             seconds = deadline - time.monotonic()
             if seconds <= 0:
                 reason = "deadline_expired"
@@ -2442,6 +2443,9 @@ class AutomationEngine:
             if after:
                 # The last check, after release, decides the receipt.
                 observed = digest
+                detail = reply.get("post_focus_detail")
+                if result == ref and detail in ("target_popup_tolerated", "field_ancestry"):
+                    post_detail = detail
             else:
                 expected = digest
             # Never propagate free-form worker data to the log or gateway.
@@ -2501,11 +2505,17 @@ class AutomationEngine:
             return {"dispatch": "unknown", "subreason": "backend_unknown"}
         if receipt.get("dispatch") == "confirmed":
             if not isinstance(expected, str) or not expected:
-                return trace.uncertain("expected_missing")
-            if not isinstance(observed, str) or not observed:
-                return trace.uncertain("observed_missing")
-            if observed != expected:
-                return trace.uncertain("digest_mismatch")
+                receipt = trace.uncertain("expected_missing")
+            elif not isinstance(observed, str) or not observed:
+                receipt = trace.uncertain("observed_missing")
+            elif observed != expected:
+                receipt = trace.uncertain("digest_mismatch")
+            elif post_detail == "target_popup_tolerated":
+                receipt["subreason"] = "post_focus_target_popup_tolerated"
+        if receipt.get("subreason") in ("post_focus", "final_focus"):
+            receipt["post_focus_detail"] = reason
+        elif post_detail:
+            receipt["post_focus_detail"] = post_detail
         if receipt.get("reason") == "target_changed":
             receipt["reason"] = receipt["subreason"] = reason
         return receipt

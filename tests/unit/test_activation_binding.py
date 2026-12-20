@@ -1050,7 +1050,9 @@ def test_bound_field_readback_and_dropdown(chrome, monkeypatch, case):
             "atspi_dropdown",
         }
         assert reply["dispatch"] == ("confirmed" if verified else "uncertain")
-        if verified:
+        if verified and "dropdown" in case:
+            assert reply["subreason"] == "post_focus_target_popup_tolerated"
+        elif verified:
             assert "subreason" not in reply
         if case == "unreadable":
             assert reply["subreason"] == "expected_missing"
@@ -1109,3 +1111,118 @@ def test_ctrl_guard_is_bound_to_one_full_check(chrome, monkeypatch):
     assert worker("paste_focus", ref=ref, insert="x")["result"] == ref
     assert worker("paste_guard", ref=ref, deadline=11.6, workspace="desk")["result"]
     assert not worker("paste_guard", ref=ref, deadline=11.6, workspace="desk")["result"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "attached",
+        "controlled",
+        "stolen",
+        "peer",
+        "foreign",
+        "foreign_unparented",
+        "wrong_owner",
+        "unlinked",
+        "active",
+        "protected",
+        "mismatch",
+        "inline",
+        "wrapper",
+        "other_child",
+        "late_focus",
+    ],
+)
+def test_omnibox_after_v(chrome, monkeypatch, case):
+    field = chrome.field
+    field.states.extend(["editable", "supports-autocompletion"])
+    combo = Node("", "combo box", children=[field])
+    toolbar = Node("", "tool bar", children=[combo], parent=chrome.frame)
+    chrome.frame.children[0] = toolbar
+    # Chrome retains unmapped, showing frames and reports document-local focus.
+    chrome.app.children.append(Node("", "frame", (0, 0, 856, 89), parent=chrome.app))
+    chrome.activate()
+    field.text = "ab"
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+
+    def link(source, kind, target):
+        relation = SimpleNamespace(
+            get_relation_type=lambda: SimpleNamespace(value_nick=kind),
+            get_n_targets=lambda: 1,
+            get_target=lambda _: target,
+        )
+        monkeypatch.setattr(source, "get_relation_set", lambda: [relation], raising=False)
+
+    def disturb(_view):
+        field.text = "axb" if case != "mismatch" else "abc"
+        if case in {"inline", "wrapper", "other_child", "peer"}:
+            field.states.remove("focused")
+            if case == "wrapper":
+                combo.states.append("focused")
+            elif case == "peer":
+                add_focus(toolbar, "entry", "editable")
+            else:
+                add_focus(field, "static" if case == "inline" else "entry")
+            return
+        popup = kwin_window(
+            43 if case.startswith("foreign") else 42, "suggestions", "", [0, 0, 856, 218]
+        )
+        popup.update(popup=True, normal=False, transient=True, transientFor="target")
+        chrome.windows.append(popup)
+        if case.startswith("foreign"):
+            if case == "foreign_unparented":
+                popup["transientFor"] = ""
+            return
+        row = Node("", "list item")
+        options = Node("", "list box", children=[row])
+        top = Node("", "frame", (0, 0, 856, 218), [Node("", children=[options])], parent=chrome.app)
+        chrome.app.children.append(top)
+        if case == "controlled":
+            link(field, "controller-for", options)
+        elif case != "unlinked":
+            link(options, "popup-for", chrome.peer_field if case == "wrong_owner" else field)
+        if case == "stolen":
+            field.states.remove("focused")
+            row.states.append("focused")
+        if case == "active":
+            top.states.append("active")
+        if case == "protected":
+            field.states.append("protected")
+        if case == "late_focus":
+            original = ax.Atspi.Text.get_text
+
+            def steal(*args):
+                row.states.append("focused")
+                return original(*args)
+
+            monkeypatch.setattr(ax.Atspi.Text, "get_text", steal)
+
+    reply, keys = run_paste(chrome, monkeypatch, "v", disturb)
+    assert len(keys) == 4
+    if case in {"attached", "controlled", "inline", "wrapper"}:
+        assert reply["dispatch"] == "confirmed"
+        assert "final_readback" in reply["timings_ms"]
+        if case in {"attached", "controlled"}:
+            assert reply["subreason"] == "post_focus_target_popup_tolerated"
+        else:
+            assert reply["post_focus_detail"] == "field_ancestry"
+    else:
+        assert reply["dispatch"] == "uncertain"
+        if case in {"mismatch", "protected"}:
+            assert reply["subreason"] == (
+                "digest_mismatch" if case == "mismatch" else "observed_missing"
+            )
+            assert reply["post_focus_detail"] == "target_popup_tolerated"
+        else:
+            assert reply["subreason"] == "post_focus"
+            assert reply["post_focus_detail"] in {
+                "popup_foreign",
+                "popup_focused",
+                "popup_unlinked",
+                "activation_conflict",
+                "focus_changed",
+                "focus_unmapped",
+                "focus_not_reported",
+            }
+            assert "final_readback" not in reply["timings_ms"]
