@@ -434,3 +434,52 @@ def test_unreadable_application_name_only_counts_inside_scope(ordinary, monkeypa
     monkeypatch.setattr(broken, "get_name", unreadable)
     install(monkeypatch, [broken, ordinary.app], ordinary.windows)
     assert bool(paste_focus(TARGET)) == (pid != 42)
+
+
+def test_kwin_popup_target_refused(ordinary):
+    ordinary.windows[0]["popup"] = True
+    assert paste_focus(TARGET) is None
+
+
+def test_ambiguous_non_frame_is_not_an_unmatched_top(ordinary):
+    ordinary.frame.states.append("active")
+    rect = (0, 0, 400, 300)
+    top = Node("B", "panel", rect, parent=ordinary.app)
+    ordinary.app.children.append(top)
+    ordinary.windows.extend(kwin_window(42, key, "B", list(rect)) for key in ("one", "two"))
+    assert paste_focus(TARGET) is None
+    top.role = "frame"
+    assert paste_focus(TARGET)
+
+
+@pytest.mark.parametrize("toolkit", ["GTK", "Chrome"])
+def test_non_qt_inline_list_editor_refused(ordinary, monkeypatch, toolkit):
+    monkeypatch.setattr(ordinary.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    ordinary.field.states.append("editable")
+    ordinary.frame.children[:] = [
+        Node("", "list", children=[ordinary.field], parent=ordinary.frame)
+    ]
+    assert paste_focus(TARGET) is None
+
+
+@pytest.mark.parametrize("role", ["document", "document text", "document frame"])
+def test_non_web_document_does_not_hide_native_list(ordinary, role):
+    view = Node("", "list", children=[ordinary.field])
+    ordinary.frame.children[:] = [Node("", role, children=[view], parent=ordinary.frame)]
+    assert paste_focus(TARGET) is None
+
+
+def test_field_focus_read_follows_final_frame_evidence(browser, monkeypatch):
+    _, _, _, field = browser
+    ref = paste_focus(TARGET)
+    assert ref
+    original = Node.get_state_set
+    reads = []
+
+    def observe(node):
+        reads.append(node)
+        return original(node)
+
+    monkeypatch.setattr(Node, "get_state_set", observe)
+    assert paste_focus({**TARGET, "ref": ref}) == ref
+    assert reads[-1] is field

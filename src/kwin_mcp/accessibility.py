@@ -2004,13 +2004,14 @@ def _bind_paste_focus(
             # stable list of proxies can change which one matches the target.
             if verify_frame is None and _candidates(current, pids, window, limits) != [frame]:
                 return False
-            states = _fresh_states(field_node)
+            if verify_frame is not None and not verify_frame(current):
+                return False
             ancestors.reverse()
+            states = _fresh_states(field_node)
             _check_native_ancestors(ancestors[1:], field_node, states, qt, limits.deadline)
             return (
                 "focused" in states
                 and _focus_kind(field_node.get_role_name(), states, chromium) == "input"
-                and (verify_frame is None or verify_frame(current))
                 and time.monotonic() < limits.deadline
             )
         except Exception:
