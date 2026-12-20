@@ -18,9 +18,15 @@ only if the helper fully writes the text to a Wayland request observed after
 the final key dispatch boundary. An earlier selection read cannot satisfy
 the wait or consume the notification for a later read. If there is no
 qualifying transfer, the result is uncertain. Wayland does not identify the
-requester or confirm that a field changed: the gateway reports a confirmed
-transfer as `dispatched_unverified`, not `verified`. The gateway obtains
-visible input consent. A compositor focus change can still race EIS delivery.
+requester. To confirm dispatch, the backend also requires an exact change
+in the original field. It predicts insertion at the caret or replacement of
+one selection before V and compares the entire field after release. Only a
+digest crosses the worker boundary on readback. Password and protected
+values are never read. An unchanged, unexpected, unreadable or oversized
+value (over 32,768 characters) leaves the receipt `uncertain`. So do missing
+caret or selection details. The gateway can still report a confirmed dispatch
+as `dispatched_unverified`. The gateway obtains visible input consent.
+A compositor focus change can still race EIS delivery.
 Older gateways may include `input_dir`; the backend ignores it for wire
 compatibility and does not use physical devices.
 
@@ -73,18 +79,36 @@ For every paste, including a uniquely mapped window, the KWin target must
 be active on both snapshots. Exactly one focused input across all candidate
 trees must belong to the independently selected frame. An editable state
 counts on any document or editor. Text, entry, password text, edit bar and
-paragraph roles also count without that state. Dialogs, popups, menus and
-lists block paste even when only a child input reports focus.
+paragraph roles also count without that state. The active target may itself
+be a dialog, alert or file chooser. Native popup, menu, dialog and list
+ancestors below it block paste, except for editable Qt inline text fields
+inside lists. Inside a web document, a list or ARIA dialog may contain the
+input. Competing focus still blocks paste.
 
 The worker rechecks the application's AT-SPI top-level set, including for
 unique mappings. A separate popup needs an explicit link to another inactive
 frame through AT-SPI `popup-for` or `subwindow-of`, or a KWin transient
-owner in another background window. Missing or conflicting ownership blocks
-paste. Retained browser popups can therefore cause conservative refusals.
+owner in another background window. A retained top-level with no KWin
+match or ownership link may report showing. Ignore it only when it is
+inactive, its entire tree has no focus and KWin has no unexplained transient
+or popup for the application.
+
+After transfer, one inactive completion dropdown may appear, including during
+a recheck. Its accessible must link to the bound input and have no focused
+node. A matching KWin popup must be attached to the target and cannot be
+a dialog or modal. For a KWin-only popup the worker infers completion from
+that parent and the input's `supports-autocompletion` state. This inference
+does not prove field ownership. The same exact readback is required.
+This exception never authorizes a keypress.
 
 Only the Chrome and Chromium toolkits can retain non-editable `document web`
 focus without competing with the input. The worker still checks their children.
-Every other structural focus counts during preparation and field selection.
+Electron apps reporting Chromium get the same treatment. Every other
+structural focus counts during preparation and field selection. With several
+WebContents in a single frame (side panel, split view or docked DevTools),
+or delayed cross-site iframe focus, a stale input in another document may
+be the only focused input reported. A readback mismatch cannot undo delivery
+to a different document. Inspect the intended field before proceeding.
 
 Collection positives can expose conflicts early.
 Even an apparently valid match may omit another input, and an empty
@@ -104,11 +128,12 @@ Seat keys can reach another field or window if focus changes between the
 last check and delivery. A change detected after V leaves the receipt
 `uncertain`. Check the destination and never automatically replay the paste.
 
-The initial binding scans for exactly one focused input, even if a
-match appears early. It allows up to 20,000 nodes and 8 seconds, reserving
-1 second for the stability check and IPC inside the transaction deadline.
-Rechecks use the same ref, a 1.5-second walk and a 2-second IPC cap. A slow
-individual bus call can still exhaust the IPC timeout.
+Binding and each recheck scan for exactly one focused input, even if a
+match appears early. Each walk allows up to 20,000 nodes and 8 seconds.
+The IPC cap is 9 seconds per request. The transaction deadline limits both,
+with one second reserved for stability and IPC. Rechecks keep the original
+ref. A slow individual bus call or several large scans can still exhaust
+the available time.
 
 On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
