@@ -1336,3 +1336,31 @@ def test_removed_top_cannot_hide_a_misdirected_paste(chrome, monkeypatch, page, 
     assert reply["dispatch"] == "uncertain"
     assert reply["subreason"] == "post_focus"
     assert reply["post_focus_detail"] == "popup_unlinked"
+
+
+def test_post_v_editor_veto_survives_until_final_readback(chrome, monkeypatch):
+    field = chrome.field
+    field.states.extend(["editable", "supports-autocompletion"])
+    field.text = "ab"
+    top = Node("", "frame", (0, 0, 856, 89), parent=chrome.app)
+    chrome.app.children.append(top)
+    chrome.activate()
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+    presses = 0
+
+    def on_press():
+        nonlocal presses
+        presses += 1
+        if presses == 2:
+            top.children.append(Node("", "entry", states=["editable"], parent=top))
+            field.text = "axb"
+
+    def remove(_view):
+        chrome.app.children.remove(top)
+
+    reply, keys = run_paste(chrome, monkeypatch, "release", remove, on_press=on_press)
+    assert len(keys) == 4 and top not in chrome.app.children
+    assert reply["dispatch"] == "uncertain"
+    assert reply["subreason"] == "final_focus"
+    assert reply["post_focus_detail"] == "popup_unlinked"

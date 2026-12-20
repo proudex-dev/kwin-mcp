@@ -28,7 +28,7 @@ import re
 import sys
 import time
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -2106,6 +2106,14 @@ def _check_paste_toplevels(
         # ordinary before/after stability check within each individual scan.
         baseline = _REFS.paste_baseline
         assert baseline is not None
+        # A retained surface can gain an editor after V and disappear
+        # before release. Later checks may only narrow the held allowance.
+        if any(top in limits.editable_tops for top in baseline.removable):
+            baseline = replace(
+                baseline,
+                removable=[top for top in baseline.removable if top not in limits.editable_tops],
+            )
+            _REFS.paste_baseline = baseline
         expected = baseline.windows
         if dropdown is not None:
             expected = expected | {(dropdown["pid"], dropdown["id"])}
