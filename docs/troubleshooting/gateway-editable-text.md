@@ -20,7 +20,7 @@ the wait or consume the notification for a later read. If there is no
 qualifying transfer, the result is uncertain. Wayland does not identify the
 requester. To confirm dispatch, the backend also requires an exact change
 in the original field. It predicts insertion at the caret or replacement of
-one selection before V and compares the entire field after release. Only a
+one selection before Ctrl and compares the entire field after release. Only a
 digest crosses the worker boundary on readback. Password and protected
 values are never read. An unchanged, unexpected, unreadable or oversized
 value (over 32,768 characters) leaves the receipt `uncertain`. So do missing
@@ -112,8 +112,9 @@ to a different document. Inspect the intended field before proceeding.
 
 Collection positives can expose conflicts early.
 Even an apparently valid match may omit another input, and an empty
-result may miss the entire focus set. Preparation, binding and each recheck
-before Ctrl and V therefore use a bounded walk before accepting a frame.
+result may miss the entire focus set. The worker scans at binding, immediately
+before Ctrl, and at both post-transfer checks. The pre-Ctrl scan also predicts
+the expected edit.
 Ordinary queries, actions and explicit-element inspection keep their existing
 matching rules.
 
@@ -128,12 +129,25 @@ Seat keys can reach another field or window if focus changes between the
 last check and delivery. A change detected after V leaves the receipt
 `uncertain`. Check the destination and never automatically replay the paste.
 
-Binding and each recheck scan for exactly one focused input, even if a
-match appears early. Each walk allows up to 20,000 nodes and 8 seconds.
+Each full scan looks for exactly one focused input, even if a match appears
+early. Each walk allows up to 20,000 nodes and 8 seconds.
 The IPC cap is 9 seconds per request. The transaction deadline limits both,
 with one second reserved for stability and IPC. Rechecks keep the original
 ref. A slow individual bus call or several large scans can still exhaust
 the available time.
+
+Ctrl-down starts a separate 300 ms deadline for dispatching V, including
+Shift if requested, selection ownership and IPC. The worker checks the
+active KWin target, window and accessible top-level sets, frame evidence,
+and the original field's parent chain, role, editability and focus. It reads
+field focus last. It never walks descendant trees while Ctrl is down.
+Failure or expiry releases the modifiers and refuses V.
+
+The short check can veto changes to top-level child counts or focus on
+up to eight previously idle editable nodes. It cannot prove that every
+other field stayed unfocused after the full scan. Scheduling and device
+delays can affect actual release time. Slow post-transfer checks can still
+exhaust the transaction deadline and leave the receipt uncertain.
 
 On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
