@@ -50,3 +50,52 @@ def test_read_only_probe(monkeypatch, outcome):
     assert result["passed"] == int(outcome == "ok")
     assert result["over_budget"] == int(outcome == "slow")
     assert result["refused"] == int(outcome in ("changed", "error"))
+
+
+@pytest.mark.parametrize(
+    ("fault", "cause"),
+    [
+        ("no_window", "target_not_found"),
+        ("query", "window_query_failed"),
+        ("unbound", "target_not_found"),
+        ("activation_conflict", "activation_conflict"),
+        ("focus_unreadable", "tree_read_error"),
+        ("timeout", "timeout"),
+        ("worker_timeout", "timeout"),
+        ("mismatch", "target_changed"),
+        ("unknown", "tree_read_error"),
+        ("error", "tree_read_error"),
+    ],
+)
+def test_setup_causes_are_bounded_and_separate_from_guard(monkeypatch, fault, cause):
+    from kwin_mcp.paste_guard_probe import measure
+
+    engine = core.AutomationEngine()
+
+    def snapshot(request):
+        if fault == "query":
+            raise RuntimeError("private")
+        return {
+            "result": {"active": None if fault == "no_window" else "private", "current": "desk"}
+        }
+
+    def exchange(op, **kwargs):
+        assert op == "paste_focus"
+        if fault == "error":
+            raise RuntimeError("private")
+        if fault == "timeout":
+            raise TimeoutError("private")
+        if fault == "worker_timeout":
+            raise core._AtspiTimeoutError("private")
+        if fault == "mismatch":
+            return {"result": "private" if kwargs["ref"] is None else "different"}
+        if fault == "unbound":
+            return {"result": None}
+        return {"result": None, "reason": "private" if fault == "unknown" else fault}
+
+    monkeypatch.setattr(engine, "_run_kwin_query", snapshot)
+    monkeypatch.setattr(engine, "_run_atspi", exchange)
+    result = measure(engine, 2)
+    assert result["setup_failures"] == {cause: 2}
+    assert result["setup_failed"] == 2 and not result["elapsed_ms"]
+    assert "private" not in json.dumps(result)

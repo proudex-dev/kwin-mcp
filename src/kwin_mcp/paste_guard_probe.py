@@ -7,46 +7,65 @@ import json
 import os
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from kwin_mcp.core import AutomationEngine
-from kwin_mcp.editable_text import PASTE_WALK_S
+from kwin_mcp.core import AutomationEngine, _AtspiTimeoutError
+from kwin_mcp.editable_text import FOCUS_REASONS, PASTE_WALK_S
 from kwin_mcp.input import _PASTE_MODIFIER_TIMEOUT
 from kwin_mcp.session import LiveSession
 
 
-def _arm(engine: AutomationEngine) -> tuple[str, str, str] | None:
-    view = engine._run_kwin_query({"op": "window_snapshot"})["result"]
-    window, workspace = view["active"], view["current"]
+def _cause(reply: dict[str, Any]) -> str:
+    reason = reply.get("reason")
+    if reason in (None, "focus_not_reported", "focus_unmapped"):
+        return "target_not_found"
+    if isinstance(reason, str) and reason in FOCUS_REASONS and reason != "focus_unreadable":
+        return reason
+    return "tree_read_error"
+
+
+def _arm(engine: AutomationEngine) -> tuple[str, str, str] | str:
+    try:
+        view = engine._atspi_result(engine._run_kwin_query({"op": "window_snapshot"}))
+        window, workspace = view["active"], view["current"]
+    except TimeoutError:
+        return "timeout"
+    except Exception:
+        return "window_query_failed"
     if not window or not workspace:
-        return None
+        return "target_not_found"
     options: dict[str, Any] = {
         "retry": False,
         "timeout_s": PASTE_WALK_S + 1,
         "deadline": time.monotonic() + 30,
         "window_id": window,
     }
-    ref = engine._atspi_result(engine._run_atspi("paste_focus", ref=None, **options))
+    reply = engine._run_atspi("paste_focus", ref=None, **options)
+    ref = engine._atspi_result(reply)
     if not ref:
-        return None
+        return _cause(reply)
     # insert only requests a prediction and arms the one-shot check.
     armed = engine._run_atspi("paste_focus", ref=ref, insert="", **options)
     if engine._atspi_result(armed) != ref:
-        return None
+        return _cause(armed) if armed.get("reason") else "target_changed"
     return window, workspace, ref
 
 
 def measure(engine: AutomationEngine, samples: int) -> dict[str, Any]:
     elapsed = []
-    passed = refused = over_budget = setup_failed = 0
+    passed = refused = over_budget = 0
+    failures: Counter[str] = Counter()
     for _ in range(samples):
         try:
             target = _arm(engine)
+        except (TimeoutError, _AtspiTimeoutError):
+            target = "timeout"
         except Exception:
-            target = None
-        if target is None:
-            setup_failed += 1
+            target = "tree_read_error"
+        if isinstance(target, str):
+            failures[target] += 1
             continue
         start = time.monotonic()
         deadline = start + _PASTE_MODIFIER_TIMEOUT
@@ -67,7 +86,8 @@ def measure(engine: AutomationEngine, samples: int) -> dict[str, Any]:
         "passed": passed,
         "refused": refused,
         "over_budget": over_budget,
-        "setup_failed": setup_failed,
+        "setup_failed": failures.total(),
+        "setup_failures": dict(failures),
     }
 
 
