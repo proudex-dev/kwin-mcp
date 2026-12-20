@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Clipboard-backed Chromium address-bar paste treats document focus in a retained frame as local only when there is no KWin completion dropdown and neither the retained frame nor its descendants are editable.
+
 - `app_log` with a PID that this session did not launch now says, after the list of available PIDs, that it reads only apps started with `app_launch` and where to find their PIDs.
 - An unknown key name in `keyboard_press` or `keyboard_hold` (`Unknown key: esc`) now has a remedy line: close key names (`Did you mean 'escape'?`) and what a key can be.
 - An `element_query` for a role no element in scope has now says so and names the close roles it saw (`role_suggestions`, e.g. `button` -> `push button`), instead of only `Found 0 elements`. Only a complete walk (no `max_depth`, not truncated, every node readable) makes this claim.

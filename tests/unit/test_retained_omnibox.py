@@ -6,7 +6,7 @@ import pytest
 
 from kwin_mcp import accessibility as ax
 
-from ._atspi_tree import Node
+from ._atspi_tree import Node, kwin_window
 from .test_activation_binding import RECT, chrome, run_paste, twins  # noqa: F401
 from .test_post_snapshot import relate
 
@@ -105,6 +105,12 @@ def replay(browser, monkeypatch, changes=(), *, textarea=False):
                 Node("", "document web", states=["focused"], parent=filler)
                 for _ in range(ax._MAX_POST_FOCUS)
             ]
+        if "dropdown" in changes:
+            popup = kwin_window(42, "suggestions", "", [0, 0, 856, 88])
+            popup.update(popup=True, normal=False, transient=True, transientFor="target")
+            browser.windows.append(popup)
+        if "top_editable" in changes:
+            top.states.append("editable")
 
     reply, keys = run_paste(browser, monkeypatch, "v", transfer)
     assert len(keys) == 4
@@ -133,6 +139,8 @@ def test_each_veto_survives_mutation(chrome, monkeypatch, changes):  # noqa: F81
         ("field_role", "activation_conflict"),
         ("field_readonly", "activation_conflict"),
         ("full_sample", "focus_unmapped"),
+        ("dropdown", "activation_conflict"),
+        ("top_editable", "activation_conflict"),
     ],
 )
 def test_retained_focus_requires_omnibox_evidence(chrome, monkeypatch, change, detail):  # noqa: F811
