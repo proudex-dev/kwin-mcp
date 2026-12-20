@@ -172,7 +172,9 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     monkeypatch.setattr(
         inp,
         "paste_offer",
-        lambda _text, _env, key, deadline, guard: inp.guarded_paste_key(key, deadline, guard),
+        lambda _text, _env, key, deadline, guard, after_transfer: inp.guarded_paste_key(
+            key, deadline, guard
+        ),
     )
     monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
     monkeypatch.setattr(engine, "_session_env", dict)
@@ -203,7 +205,8 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
         "field": "focus_changed",
     }
     assert engine._paste_key(request) == (
-        {"dispatch": "confirmed"}
+        # This stub dispatches keys without providing any readback.
+        {"dispatch": "uncertain"}
         if disturbance == "none"
         else {"dispatch": "rejected", "reason": reasons[disturbance]}
     )

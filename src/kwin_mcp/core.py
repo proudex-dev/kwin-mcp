@@ -2316,13 +2316,21 @@ class AutomationEngine:
                 fields["window_id"],
             )
 
-        def focus_ref(ref: str | None) -> str | None:
-            nonlocal reason
+        expected: str | None = None
+        verified = False
+
+        def focus_ref(ref: str | None, *, after: bool = False) -> str | None:
+            nonlocal reason, expected, verified
             seconds = deadline - time.monotonic()
             if seconds <= 0:
                 reason = "deadline_expired"
                 return None
             reason = "atspi_unavailable"
+            readback: dict[str, Any] = {}
+            if after:
+                readback["after_paste"] = True
+            elif ref is not None:
+                readback["insert"] = fields["text"]
             try:
                 reply = self._run_atspi(
                     "paste_focus",
@@ -2331,11 +2339,18 @@ class AutomationEngine:
                     deadline=deadline,
                     window_id=fields["window_id"],
                     ref=ref,
+                    **readback,
                 )
             except _AtspiTimeoutError:
                 reason = "atspi_timeout"
                 return None
             result = self._atspi_result(reply)
+            digest = reply.get("text_digest")
+            if after:
+                # The last check, after release, decides the receipt.
+                verified = isinstance(expected, str) and bool(expected) and digest == expected
+            else:
+                expected = digest
             # Never propagate free-form worker data to the log or gateway.
             detail = reply.get("reason")
             reason = (
@@ -2357,18 +2372,27 @@ class AutomationEngine:
             reason = "session_unavailable"
             env = self._session_env()
 
-            def target_unchanged() -> bool:
+            def target_unchanged(*, after: bool = False) -> bool:
                 try:
-                    return window_is_focused() and focus_ref(ref) == ref
+                    return window_is_focused() and focus_ref(ref, after=after) == ref
                 except Exception:
                     return False
 
         except Exception:
             return {"dispatch": "rejected", "reason": reason}
         try:
-            receipt = inp.paste_offer(fields["text"], env, chord, deadline, target_unchanged)
+            receipt = inp.paste_offer(
+                fields["text"],
+                env,
+                chord,
+                deadline,
+                target_unchanged,
+                after_transfer=lambda: target_unchanged(after=True),
+            )
         except Exception:
             return {"dispatch": "unknown"}
+        if receipt.get("dispatch") == "confirmed" and not verified:
+            return {"dispatch": "uncertain"}
         if receipt.get("reason") == "target_changed":
             receipt["reason"] = reason
         return receipt

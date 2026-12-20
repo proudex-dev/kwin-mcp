@@ -210,37 +210,20 @@ def test_flatpak_proxy_uses_only_instance_pids(twins, monkeypatch, tmp_path):
     assert worker("paste_focus", ref=ref)["result"] is None
 
 
-@pytest.mark.parametrize("change", ["move", "second", "popup", "dropdown", "window"])
-@pytest.mark.parametrize("phase", ["ctrl", "v", "release"])
-def test_focus_change_rejects_before_v_or_is_uncertain_without_replay(
-    chrome, monkeypatch, change, phase
-):
-    chrome.activate()
+def run_paste(chrome, monkeypatch, phase, disturb, text="x"):
     engine = AutomationEngine()
     keys = []
     ctrl, vee = inputs.chord_keycodes("ctrl+v")
     view = {"current": "desk", "active": "target"}
 
-    def disturb():
-        if change == "window":
-            view["active"] = "peer"
-        elif change == "dropdown":
-            chrome.app.children.append(Node("", "list box", states=["active"], parent=chrome.app))
-        elif change == "popup":
-            add_focus(chrome.frame, "popup menu")
-        else:
-            if change == "move":
-                chrome.field.states.clear()
-            chrome.peer_field.states.append("focused")
-
     def emit(_device, code, state):
         keys.append((code, state))
         if state and ((phase == "ctrl" and code == ctrl) or (phase == "v" and code == vee)):
-            disturb()
+            disturb(view)
 
     def release(**options):
         if phase == "release" and options.get("require_owned"):
-            disturb()
+            disturb(view)
         return True
 
     events = iter(["READY", "TRANSFERRED"])
@@ -266,8 +249,38 @@ def test_focus_change_rejects_before_v_or_is_uncertain_without_replay(
     )
     monkeypatch.setattr(engine, "_run_kwin_query", lambda _: {"ok": True, "result": view})
     reply = engine._paste_key(
-        dict(window_id="target", workspace="desk", deadline=24.0, keys="ctrl+v", text="")
+        dict(window_id="target", workspace="desk", deadline=24.0, keys="ctrl+v", text=text)
     )
+    return reply, keys
+
+
+@pytest.mark.parametrize("change", ["move", "second", "popup", "dropdown", "window"])
+@pytest.mark.parametrize("phase", ["ctrl", "v", "release"])
+def test_focus_change_rejects_before_v_or_is_uncertain_without_replay(
+    chrome, monkeypatch, change, phase
+):
+    chrome.activate()
+    ctrl, vee = inputs.chord_keycodes("ctrl+v")
+
+    chrome.field.text = "ab"
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+
+    def disturb(view):
+        # Even a matching readback must not hide a changed focus or window.
+        chrome.field.text = "axb"
+        if change == "window":
+            view["active"] = "peer"
+        elif change == "dropdown":
+            chrome.app.children.append(Node("", "list box", states=["active"], parent=chrome.app))
+        elif change == "popup":
+            add_focus(chrome.frame, "popup menu")
+        else:
+            if change == "move":
+                chrome.field.states.clear()
+            chrome.peer_field.states.append("focused")
+
+    reply, keys = run_paste(chrome, monkeypatch, phase, disturb)
     if phase == "ctrl":
         assert reply["dispatch"] == "rejected"
         assert keys == [(ctrl, 1), (ctrl, 0)]
@@ -884,3 +897,143 @@ def test_twin_overlay_requires_unambiguous_background_owner(chrome, monkeypatch,
         relation.get_target = lambda _: getattr(chrome, owner)
     assert worker("paste_focus", ref=ref)["result"] is None
     assert worker("paste_focus")["result"] is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "insert",
+        "selection",
+        "unchanged",
+        "unexpected",
+        "same_selection",
+        "password",
+        "protected",
+        "unreadable",
+        "foreign_field",
+        "wrong_position",
+        "dropdown",
+        "early_dropdown",
+        "mid_scan_dropdown",
+        "mid_scan_other_dropdown",
+        "mid_scan_extra_dropdown",
+        "atspi_dropdown",
+        "other_dropdown",
+        "focused_dropdown",
+        "kwin_dropdown",
+        "unowned_popup",
+        "dropdown_no_change",
+        "late_change",
+    ],
+)
+def test_bound_field_readback_and_dropdown(chrome, monkeypatch, case):
+    chrome.activate()
+    field = chrome.field
+    field.text = "axb" if case == "same_selection" else "a_b"
+    start = field.text
+    selected = case in {"selection", "same_selection"}
+    text = ax.Atspi.Text
+    monkeypatch.setattr(text, "get_n_selections", lambda _: int(selected), raising=False)
+    monkeypatch.setattr(text, "get_caret_offset", lambda _: 1, raising=False)
+    monkeypatch.setattr(
+        text,
+        "get_selection",
+        lambda *_: SimpleNamespace(start_offset=1, end_offset=2),
+        raising=False,
+    )
+    if case in {"password", "protected"}:
+        if case == "password":
+            field.role = "password text"
+        else:
+            field.states.append("protected")
+        monkeypatch.setattr(text, "get_character_count", lambda _: pytest.fail("password read"))
+    if case == "unreadable":
+        monkeypatch.setattr(field, "get_text_iface", lambda: None)
+    if case == "kwin_dropdown":
+        field.states.append("supports-autocompletion")
+    if case == "late_change":
+        # Simulate an input that first updated as expected, then changed during release.
+        original = text.get_text
+
+        def observe(reader, begin, end):
+            result = original(reader, begin, end)
+            if result == "ax_b":
+                field.text = start
+            return result
+
+        monkeypatch.setattr(text, "get_text", observe)
+
+    def disturb(_view):
+        if case == "foreign_field":
+            chrome.peer_field.text = "ax_b"
+        elif case not in {"unchanged", "dropdown_no_change", "early_dropdown"}:
+            field.text = {"unexpected": "changed", "wrong_position": "a_bx"}.get(
+                case, "axb" if selected else "ax_b"
+            )
+        if "dropdown" in case or case == "unowned_popup":
+            popup = kwin_window(42, "suggestions", "", [0, 0, 856, 88])
+            popup.update(popup=True, normal=False, transient=True, transientFor="target")
+            if case != "atspi_dropdown":
+                chrome.windows.append(popup)
+            if case in {"kwin_dropdown", "unowned_popup"}:
+                return
+            top = Node("", "list box", (0, 0, 856, 88), parent=chrome.app)
+            owner = chrome.peer_field if "other_dropdown" in case else field
+            relation = SimpleNamespace(
+                get_relation_type=lambda: SimpleNamespace(value_nick="popup-for"),
+                get_n_targets=lambda: 1,
+                get_target=lambda _: owner,
+            )
+            monkeypatch.setattr(top, "get_relation_set", lambda: [relation], raising=False)
+            chrome.app.children.append(top)
+            if case.startswith("mid_scan"):
+                chrome.windows.pop()
+                chrome.app.children.pop()
+
+                def snapshots():
+                    yield list(chrome.windows), ""
+                    chrome.windows.append(popup)
+                    chrome.app.children.append(top)
+                    if case == "mid_scan_extra_dropdown":
+                        chrome.windows.append(kwin_window(42, "new", "", [0, 0, 500, 200]))
+                    for _ in range(3):
+                        yield list(chrome.windows), ""
+
+                monkeypatch.setattr(ax, "_kwin_windows", iter(snapshots()).__next__)
+            if case == "focused_dropdown":
+                add_focus(top, "entry")
+
+    early = case == "early_dropdown"
+    reply, keys = run_paste(chrome, monkeypatch, "ctrl" if early else "v", disturb)
+    ctrl, vee = inputs.chord_keycodes("ctrl+v")
+    if early:
+        assert reply["dispatch"] == "rejected"
+        assert keys == [(ctrl, 1), (ctrl, 0)]
+    else:
+        assert keys == [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
+        verified = case in {
+            "insert",
+            "selection",
+            "dropdown",
+            "kwin_dropdown",
+            "mid_scan_dropdown",
+            "atspi_dropdown",
+        }
+        assert reply == {"dispatch": "confirmed" if verified else "uncertain"}
+
+
+def test_focus_change_during_pre_key_text_read_refuses(chrome, monkeypatch):
+    chrome.activate()
+    chrome.field.text = "ab"
+    text = ax.Atspi.Text
+    monkeypatch.setattr(text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(text, "get_caret_offset", lambda _: 1, raising=False)
+
+    def read(*_args):
+        chrome.field.states.clear()
+        return "ab"
+
+    monkeypatch.setattr(text, "get_text", read)
+    reply, keys = run_paste(chrome, monkeypatch, "v", lambda _: None)
+    assert reply["dispatch"] == "rejected"
+    assert not keys

@@ -1905,6 +1905,7 @@ class InputBackend:
         chord: str,
         deadline: float,
         target_unchanged: Callable[[], bool],
+        after_transfer: Callable[[], bool] | None = None,
     ) -> dict[str, str]:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
         try:
@@ -1949,9 +1950,10 @@ class InputBackend:
                     return {"dispatch": "uncertain"}
                 if helper.next_event(transfer_deadline - time.monotonic()) != "TRANSFERRED":
                     return {"dispatch": "uncertain"}
-                if not target_unchanged() or not helper.release(require_owned=True, reap=True):
+                check = after_transfer or target_unchanged
+                if not check() or not helper.release(require_owned=True, reap=True):
                     return {"dispatch": "uncertain"}
-                if not target_unchanged():
+                if not check():
                     return {"dispatch": "uncertain"}
                 with key_fence():
                     if time.monotonic() >= deadline:

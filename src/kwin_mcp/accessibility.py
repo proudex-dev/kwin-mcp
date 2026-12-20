@@ -107,6 +107,8 @@ class _WindowMapping:
     offset: tuple[int, int] | None = None
     anchor: tuple[int, int] | None = None
     verify_active: Callable[[list[KWinWindow]], bool] | None = None
+    verify_frame: Callable[[list[Any]], bool] | None = None
+    completion: KWinWindow | None = None
     evidence: Evidence | None = None
     focused: tuple[Any, int] | None = None
 
@@ -328,6 +330,7 @@ class _WalkLimits:
     roles: set[str] = field(default_factory=set)
     unreadable: int = 0
     paste_mapping_error: str = ""
+    post_paste_field: Any | None = None
 
     def start(self) -> None:
         """Reset the counters and start the clock for a new walk."""
@@ -693,6 +696,8 @@ def _resolve_refs(
     read_text: bool = True,
     paste_window: str | None = None,
     limits: _WalkLimits | None = None,
+    after_paste: bool = False,
+    observe_paste: Callable[[Any, str], None] | None = None,
 ) -> list[_Resolved]:
     """Re-read every ref's element with its live rect and window mapping.
 
@@ -759,12 +764,18 @@ def _resolve_refs(
             results.append(_Resolved(ref, entry, error=error))
             continue
         info.ref, info.app = ref, entry.app
+        if after_paste and limits is not None:
+            limits.post_paste_field = entry.accessible
         mapping = toplevel_mapping(entry)
         if paste_window is not None and (
             entry.evidence != mapping.evidence
             or (mapping.focused is not None and mapping.focused[0] != entry.accessible)
         ):
             raise ActivationRefusedError("focus_changed")
+        if observe_paste is not None and mapping.focused is not None:
+            # Text calls may block or change focus. Keep them inside the
+            # two snapshots, before final activation and ancestry checks.
+            observe_paste(entry.accessible, info.role)
         pending.append((info, mapping))
         results.append(_Resolved(ref, entry, info))
 
@@ -1311,9 +1322,13 @@ def _apply_stability(
         before = {_window_key(window) for window in kwin_before if window["pid"] in owners}
         after = {_window_key(window) for window in kwin_after if window["pid"] in owners}
         for mapping in mappings:
-            if before != after or (
-                mapping.verify_active is not None and not mapping.verify_active(kwin_after)
-            ):
+            valid = mapping.verify_active is None or mapping.verify_active(kwin_after)
+            # Only a post-transfer field check may identify a newly opened
+            # completion. No other addition, removal or geometry change passes.
+            expected = before
+            if mapping.completion is not None:
+                expected = before | {_window_key(mapping.completion)}
+            if not valid or expected != after:
                 mapping.window, mapping.offset, mapping.reason = None, None, "windows-changed"
 
 
@@ -1701,7 +1716,7 @@ def _identical_paste_mapping(
     _, _, anchor = _match_toplevel(pids, name, rect, [window])
 
     def check_frames(current: list[Any]) -> None:
-        if current != children or _candidates(current, pids, window) != candidates:
+        if _candidates(current, pids, window) != candidates:
             raise ActivationRefusedError("frame_changed")
         for top in current:
             states = _fresh_states(top)
@@ -1714,11 +1729,9 @@ def _identical_paste_mapping(
 
     check_frames(children)
 
-    def verify(after: list[KWinWindow]) -> bool:
+    def verify(current: list[Any]) -> bool:
         try:
-            if [w["id"] for w in after if w["active"]] != [target]:
-                return False
-            check_frames(_toplevels(app))
+            check_frames(current)
             return current_evidence() == evidence
         except Exception:
             return False
@@ -1728,7 +1741,7 @@ def _identical_paste_mapping(
         "",
         rect,
         anchor=anchor,
-        verify_active=verify,
+        verify_frame=verify,
         evidence=evidence,
     )
     return children.index(frame), binding
@@ -1789,11 +1802,8 @@ def _active_paste_mapping(
     if window is None or anchor is None:
         return None
 
-    def verify(after: list[KWinWindow]) -> bool:
+    def verify(current: list[Any]) -> bool:
         try:
-            if [w["id"] for w in after if w["active"]] != [target]:
-                return False
-            current = _toplevels(app)
             selected = active_index(current)
             return (
                 selected is not None
@@ -1805,7 +1815,7 @@ def _active_paste_mapping(
             # A disappearing frame invalidates this binding, not the worker generation.
             return False
 
-    return index, _WindowMapping(window, "", rect, anchor=anchor, verify_active=verify)
+    return index, _WindowMapping(window, "", rect, anchor=anchor, verify_frame=verify)
 
 
 def _popup_owner(top: Any) -> Any | None:
@@ -1829,8 +1839,8 @@ def _check_paste_toplevels(
     pids: frozenset[int],
     target: str,
     limits: _WalkLimits,
-) -> None:
-    """Check native overlays and prove retained windowless trees are idle."""
+) -> tuple[KWinWindow | None, Any | None]:
+    """Check native overlays and identify any post-transfer completion."""
     deadline = limits.deadline
     live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
 
@@ -1842,14 +1852,28 @@ def _check_paste_toplevels(
         for w in live
         if w["id"] != target and w["normal"] and _eligible(w) and not transient(w)
     }
+    # Only the post-transfer checks can recognize a new completion popup.
+    field_node = limits.post_paste_field
+    dropdown = None
     for w in live:
         if w["id"] == target:
             if w["popup"]:
                 raise ActivationRefusedError("activation_conflict")
             continue
         if transient(w) and w["transientFor"] not in background:
-            raise ActivationRefusedError("activation_conflict")
+            if (
+                field_node is None
+                or dropdown is not None
+                or not w["popup"]
+                or w["active"]
+                or w["dialog"]
+                or w["modal"]
+                or w["transientFor"] != target
+            ):
+                raise ActivationRefusedError("activation_conflict")
+            dropdown = w
 
+    completion_top = None
     frames = []
     overlays = []
     for top in children:
@@ -1866,6 +1890,23 @@ def _check_paste_toplevels(
             if rect is not None
             else (None, "", None)
         )
+        if (
+            field_node is not None
+            and top != frame
+            and (owner == field_node or (window is not None and window is dropdown))
+        ):
+            if (
+                completion_top is not None
+                or owner != field_node
+                or role not in {"list", "list box", "listbox", "window", "popup"}
+                or reason == "ambiguous"
+                or window is not dropdown
+                or "focused" in states
+                or _focused_descendants(top, limits, chromium=False)
+            ):
+                raise ActivationRefusedError("activation_conflict")
+            completion_top = top
+            continue
         if (
             role in {"frame", "window"}
             and owner is None
@@ -1886,12 +1927,22 @@ def _check_paste_toplevels(
             raise ActivationRefusedError("activation_conflict")
         overlays.append((owner, window))
 
+    # Some completion surfaces have no accessible peer. Require the
+    # field's autocomplete state as well as the KWin parent and readback.
+    if (
+        dropdown is not None
+        and completion_top is None
+        and "supports-autocompletion" not in _fresh_states(field_node)
+    ):
+        raise ActivationRefusedError("activation_conflict")
+
     for owner, window in overlays:
         if owner is not None:
             if owner not in frames:
                 raise ActivationRefusedError("activation_conflict")
         elif window is None or window["transientFor"] not in background:
             raise ActivationRefusedError("activation_conflict")
+    return dropdown, completion_top
 
 
 def _bind_paste_focus(
@@ -1924,7 +1975,7 @@ def _bind_paste_focus(
     if owner != frame:
         raise ActivationRefusedError("activation_conflict")
 
-    verify_frame = mapping.verify_active
+    verify_frame = mapping.verify_frame
 
     def verify(after: list[KWinWindow]) -> bool:
         try:
@@ -1940,9 +1991,15 @@ def _bind_paste_focus(
             if node != frame:
                 return False
             current = _toplevels(app, limits)
-            if current != children or frame.get_parent() != app:
+            if frame.get_parent() != app:
                 return False
-            _check_paste_toplevels(current, frame, after, pids, target, limits)
+            mapping.completion, extra = _check_paste_toplevels(
+                current, frame, after, pids, target, limits
+            )
+            if current != children and (
+                extra is None or [top for top in current if top != extra] != children
+            ):
+                return False
             # Ordinary mappings have no separate frame verifier. Even a
             # stable list of proxies can change which one matches the target.
             if verify_frame is None and _candidates(current, pids, window, limits) != [frame]:
@@ -1953,7 +2010,7 @@ def _bind_paste_focus(
             return (
                 "focused" in states
                 and _focus_kind(field_node.get_role_name(), states, chromium) == "input"
-                and (verify_frame is None or verify_frame(after))
+                and (verify_frame is None or verify_frame(current))
                 and time.monotonic() < limits.deadline
             )
         except Exception:
@@ -2563,6 +2620,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         ref = paste_focus(request, diagnostics)
         if ref is None:
             return {"ok": True, "result": None, "reason": diagnostics.reason}
+        if diagnostics.text_digest is not None:
+            return {"ok": True, "result": ref, "text_digest": diagnostics.text_digest}
         return {"ok": True, "result": ref}
 
     if op == "edit_text":

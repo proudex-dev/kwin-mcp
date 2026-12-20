@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -40,10 +41,46 @@ class FocusDiagnostics:
     truncated: str = ""
     focused: int = 0
     unreadable: int = 0
+    text_digest: str | None = None
+
+
+def _paste_digest(node: Any, role: str, insert: str | None) -> str | None:
+    """Fingerprint the expected edit before dispatch or the actual field after it."""
+    from kwin_mcp.accessibility import Atspi, _fresh_states
+
+    try:
+        states = _fresh_states(node)
+        if role.casefold() == "password text" or "protected" in states or "focused" not in states:
+            return None
+        reader = node.get_text_iface()
+        if reader is None:
+            return None
+        count = Atspi.Text.get_character_count(reader)
+        if not 0 <= count <= READ_CHARS:
+            return None
+        value = Atspi.Text.get_text(reader, 0, count) if count else ""
+        if not isinstance(value, str) or len(value) != count:
+            return None
+        if insert is not None:
+            selections = Atspi.Text.get_n_selections(reader)
+            if selections == 0:
+                start = end = Atspi.Text.get_caret_offset(reader)
+            elif selections == 1:
+                selection = Atspi.Text.get_selection(reader, 0)
+                start, end = selection.start_offset, selection.end_offset
+            else:
+                return None
+            if not 0 <= start <= end <= count or value[start:end] == insert:
+                return None
+            value = value[:start] + insert + value[end:]
+        return hashlib.sha256(value.encode()).hexdigest()
+    except Exception:
+        # Unsupported, stale or unreadable Text never proves a paste.
+        return None
 
 
 def paste_focus(request: dict[str, Any], diagnostics: FocusDiagnostics | None = None) -> str | None:
-    """Bind or recheck the focused accessible in the authorized window without reading text."""
+    """Bind or recheck the focused field with optional private readback."""
     report = diagnostics or FocusDiagnostics()
     try:
         return _paste_focus(request, report)
@@ -72,7 +109,20 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
     limits = _WalkLimits(windows=frozenset({window_id}), text_max_chars=None, time_budget_s=budget)
     if ref is not None:
         limits.start()
-        resolved = _resolve_refs([ref], read_text=False, paste_window=window_id, limits=limits)[0]
+        after = request.get("after_paste", False)
+
+        def observe(node: Any, role: str) -> None:
+            if after or "insert" in request:
+                report.text_digest = _paste_digest(node, role, request.get("insert"))
+
+        resolved = _resolve_refs(
+            [ref],
+            read_text=False,
+            paste_window=window_id,
+            limits=limits,
+            after_paste=after,
+            observe_paste=observe,
+        )[0]
         info = resolved.info
         if resolved.entry is None or not info:
             report.reason = "focus_ref_stale"
