@@ -137,8 +137,9 @@ ref. A slow individual bus call or several large scans can still exhaust
 the available time.
 
 Ctrl-down starts a separate 300 ms deadline for dispatching V, including
-Shift if requested, selection ownership and IPC. The worker checks the
-active KWin target, window and accessible top-level sets, frame evidence,
+Shift if requested, selection ownership and IPC. The existing worker reads
+the desktop, active window and window set in one KWin script. No process
+starts during this check. The worker also checks accessible top-levels, frame evidence,
 and the original field's parent chain, role, editability and focus. It reads
 field focus last. It never walks descendant trees while Ctrl is down.
 Failure or expiry releases the modifiers and refuses V.
@@ -172,3 +173,38 @@ both its receipt and audit. Codes contain no window titles or pasted data.
 - `clipboard_not_ready` and `selection_not_owned` distinguish helper readiness
   from a failed ownership check. After V, an unconfirmed transfer remains
   uncertain. Do not retry it automatically.
+
+## Measure the guard without pressing keys
+
+From the checkout in a Wayland session with accessibility already enabled, run
+
+```sh
+uv run --frozen python -m kwin_mcp.paste_guard_probe --delay 5 --samples 10
+```
+
+During the delay, focus an empty, disposable text field in a uniquely
+identifiable window. Keep focus there through the run. Use a single window
+if identical frames require activation history. The probe starts a private
+worker and performs the usual field binding and pre-Ctrl recheck for each
+sample. These can read field text for the edit prediction. The probe never
+activates a window, opens an input device, accesses the clipboard or sends
+keys. It prints only times and counts for a live run.
+
+`elapsed_ms` times the production guard call, including worker IPC, the
+KWin snapshot and the final accessibility checks. Setup and full scans are
+outside the timer. The probe allows the guard the full 300 ms. In a real
+paste the modifier delays, device waits and clipboard ownership check use
+part of that budget, so look for headroom. A successful probe does not
+verify key delivery or readback.
+
+- `passed` counts positive replies before expiry.
+- `refused` counts negative replies and errors before expiry.
+- `over_budget` counts calls that used at least 300 ms.
+- `setup_failed` counts attempts that could not bind and arm a field.
+  They have no timing sample.
+
+Exit status is zero only if all requested samples passed. A late worker
+reply is discarded before the next request. The worker unloads its script
+on exit from the check, even on timeout. If the worker dies, the gateway
+uses its private script directory to retry unloading and remove leftovers.
+This recovery requires a surviving gateway and a responsive KWin session bus.

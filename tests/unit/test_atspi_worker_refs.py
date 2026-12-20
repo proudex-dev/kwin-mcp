@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from kwin_mcp.core import AutomationEngine
+from kwin_mcp.paste_guard_probe import measure
 
 if TYPE_CHECKING:
     import pytest
@@ -90,6 +91,14 @@ def test_worker_query_ref_is_shared_with_text_operations(
             **target,
         )
         assert engine._atspi_result(guard) is True
+        monkeypatch.setattr(
+            engine,
+            "_run_kwin_query",
+            lambda _: {"ok": True, "result": {"active": "fixture-window", "current": "desk"}},
+        )
+        probe = measure(engine, 2)
+        assert probe["passed"] == 2
+        assert len(probe["elapsed_ms"]) == 2
         edit = engine._run_atspi(
             "edit_text",
             mode="replace",
