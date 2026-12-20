@@ -52,6 +52,7 @@ def test_worker_query_ref_is_shared_with_text_operations(
             Atspi.EditableText.set_text_contents = replace
             window = kwin_window(1, "fixture-window", "Fixture", [0, 0, 100, 50], active=True)
             geometry.collect_windows = lambda *args: [window]
+            geometry.paste_snapshot = lambda end: ("desk", "fixture-window", [window])
             """
         ),
         encoding="utf-8",
@@ -81,7 +82,12 @@ def test_worker_query_ref_is_shared_with_text_operations(
         focus = engine._run_atspi("paste_focus", retry=False, timeout_s=5, insert="x", **target)
         assert engine._atspi_result(focus) == element["ref"]
         guard = engine._run_atspi(
-            "paste_guard", retry=False, timeout_s=0.3, deadline=time.monotonic() + 0.3, **target
+            "paste_guard",
+            retry=False,
+            timeout_s=0.3,
+            deadline=time.monotonic() + 0.3,
+            workspace="desk",
+            **target,
         )
         assert engine._atspi_result(guard) is True
         edit = engine._run_atspi(

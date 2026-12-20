@@ -677,14 +677,27 @@ def windows(timeout: float = 5.0) -> list[KWinWindow]:
     return [w for w in collect_windows(timeout) if not w["deleted"]]
 
 
-def window_snapshot() -> dict[str, object]:
-    """Read the current desktop, active id and windows in a single KWin script."""
-    payload = json.loads(run_kwin_script(_WINDOW_SNAPSHOT))
+def _snapshot(payload: object) -> tuple[dict[str, object], list[KWinWindow]]:
     if not isinstance(payload, dict) or not isinstance(payload.get("windows"), list):
         raise ValueError("Invalid window snapshot")
     records = _parse_windows(json.dumps(payload["windows"]))
     if len(records) != len(payload["windows"]):
         raise ValueError("Incomplete window snapshot")
+    return payload, records
+
+
+def paste_snapshot(deadline: float) -> tuple[object, object, list[KWinWindow]]:
+    """Preserve even deleted records for the worker's before/after comparison."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    payload, records = _snapshot(json.loads(run_kwin_script(_WINDOW_SNAPSHOT, remaining)))
+    return payload["current"], payload["active"], records
+
+
+def window_snapshot() -> dict[str, object]:
+    """Read the current desktop, active id and windows in a single KWin script."""
+    payload, records = _snapshot(json.loads(run_kwin_script(_WINDOW_SNAPSHOT)))
     payload["windows"] = [record for record in records if not record["deleted"]]
     return payload
 

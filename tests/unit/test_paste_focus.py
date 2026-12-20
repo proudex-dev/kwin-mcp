@@ -571,8 +571,65 @@ def test_ctrl_guard_does_not_walk_retained_top(ordinary, monkeypatch):
     ordinary.app.children.append(top)
     ref = paste_focus(TARGET)
     assert ref and paste_focus({**TARGET, "ref": ref, "insert": "x"}) == ref
+    from kwin_mcp import geometry
+
+    monkeypatch.setattr(geometry, "paste_snapshot", lambda _: ("desk", "target", ordinary.windows))
     monkeypatch.setattr(top, "get_child_at_index", lambda _: pytest.fail("walked retained tree"))
     reply = accessibility._handle_request(
-        dict(op="paste_guard", window_id="target", ref=ref, deadline=10.3)
+        dict(op="paste_guard", window_id="target", ref=ref, deadline=10.3, workspace="desk")
     )
     assert reply["result"] is True
+
+
+@pytest.mark.parametrize(
+    "fault", ["role", "editable", "pids", "ref", "window_id", "workspace", "bool"]
+)
+def test_guard_rejects_independent_binding_changes(ordinary, monkeypatch, fault):
+    from kwin_mcp import geometry
+
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: 0.875)
+    ordinary.field.states.append("editable")
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref, "insert": "x"}) == ref
+    request = dict(op="paste_guard", window_id="target", ref=ref, deadline=1, workspace="desk")
+    if fault == "role":
+        ordinary.field.role = "text"
+    elif fault == "editable":
+        ordinary.field.states.remove("editable")
+    elif fault == "pids":
+        monkeypatch.setattr(accessibility, "_window_pids", lambda *_: frozenset({42, 43}))
+    elif fault == "bool":
+        request["deadline"] = True
+    else:
+        request[fault] = "different"
+    monkeypatch.setattr(geometry, "paste_snapshot", lambda _: ("desk", "target", ordinary.windows))
+    assert accessibility._handle_request(request)["result"] is False
+
+
+@pytest.mark.parametrize("deadline", [101, 101.0])
+def test_single_worker_snapshot_under_ctrl(ordinary, monkeypatch, deadline):
+    clock = SimpleNamespace(now=99.0)
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(accessibility.time, "sleep", lambda s: setattr(clock, "now", clock.now + s))
+    held, snapshots = [], []
+
+    def snapshot(end):
+        snapshots.append((len(held), end, clock.now))
+        return "desk", "target", ordinary.windows
+
+    def heavy_walk():
+        clock.now = 100.875
+
+    reply, keys = run_paste(
+        ordinary,
+        monkeypatch,
+        "ctrl",
+        lambda _: None,
+        deadline=deadline,
+        before_ctrl=heavy_walk,
+        snapshot=snapshot,
+        on_press=lambda: held.append(clock.now),
+    )
+    assert held, reply
+    assert snapshots == [(1, deadline, 100.885)]
+    assert len(keys) == 4

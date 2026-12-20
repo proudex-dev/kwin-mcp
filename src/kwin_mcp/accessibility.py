@@ -249,7 +249,7 @@ class _RefTable:
         self.capacity = capacity
         self._entries: OrderedDict[str, _RefEntry] = OrderedDict()
         self._counter = 0
-        self.paste_guard: tuple[str, str, Callable[[float], bool]] | None = None
+        self.paste_guard: tuple[str, str, Callable[[float, str], bool]] | None = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -335,7 +335,7 @@ class _WalkLimits:
     paste_mapping_error: str = ""
     post_paste_field: Any | None = None
     arm_paste: bool = False
-    paste_guard: Callable[[float], bool] | None = None
+    paste_guard: Callable[[float, str], bool] | None = None
     idle_editors: list[Any] = field(default_factory=list)
 
     def start(self) -> None:
@@ -2055,12 +2055,15 @@ def _bind_paste_focus(
     if limits.arm_paste:
         baseline = {_window_key(w) for w in kwin if w["pid"] in pids}
 
-        def guard(deadline: float) -> bool:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+        def guard(deadline: float, workspace: str) -> bool:
+            from kwin_mcp.geometry import paste_snapshot
+
+            if not workspace or time.monotonic() >= deadline:
                 return False
-            after, error = _kwin_windows(remaining)
-            if error or _window_pids(app.get_process_id(), after) != pids:
+            current, active, after = paste_snapshot(deadline)
+            if (current, active) != (workspace, target) or time.monotonic() >= deadline:
+                return False
+            if _window_pids(app.get_process_id(), after) != pids:
                 return False
             if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
                 return False
@@ -2637,7 +2640,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 pending is not None
                 and type(request.get("deadline")) in (int, float)
                 and pending[:2] == (request["window_id"], request["ref"])
-                and pending[2](request["deadline"])
+                and pending[2](request["deadline"], request["workspace"])
             )
         except Exception:
             valid = False

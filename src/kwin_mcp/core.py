@@ -2326,6 +2326,22 @@ class AutomationEngine:
 
     # ── Keyboard ──────────────────────────────────────────────────────────
 
+    def _paste_guard(self, window_id: str, workspace: str, ref: str, end: float) -> bool:
+        """Use only the worker that completed the full pre-Ctrl scan."""
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return False
+        reply = self._run_atspi(
+            "paste_guard",
+            retry=False,
+            timeout_s=remaining,
+            deadline=end,
+            window_id=window_id,
+            workspace=workspace,
+            ref=ref,
+        )
+        return self._atspi_result(reply) is True
+
     def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
         chord = fields["keys"]
         deadline = fields["deadline"]
@@ -2334,13 +2350,10 @@ class AutomationEngine:
 
         reason = "input_unavailable"
 
-        def window_is_focused(end: float | None = None) -> bool:
+        def window_is_focused() -> bool:
             nonlocal reason
             reason = "window_query_failed"
-            request: dict[str, object] = {"op": "window_snapshot"}
-            if end is not None:
-                request["guard_deadline"] = end
-            reply = self._run_kwin_query(request)
+            reply = self._run_kwin_query({"op": "window_snapshot", "guard_deadline": deadline})
             if not reply["ok"]:
                 return False
             view = reply["result"]
@@ -2408,22 +2421,8 @@ class AutomationEngine:
 
             def held_guard(end: float) -> bool:
                 nonlocal reason
-                if not window_is_focused(end):
-                    return False
-                remaining = end - time.monotonic()
-                if remaining <= 0:
-                    reason = "deadline_expired"
-                    return False
                 reason = "focus_changed"
-                reply = self._run_atspi(
-                    "paste_guard",
-                    retry=False,
-                    timeout_s=remaining,
-                    deadline=end,
-                    window_id=fields["window_id"],
-                    ref=ref,
-                )
-                return self._atspi_result(reply) is True
+                return self._paste_guard(fields["window_id"], fields["workspace"], ref, end)
 
             def target_unchanged(*, after: bool = False) -> bool:
                 try:

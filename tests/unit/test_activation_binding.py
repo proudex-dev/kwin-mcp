@@ -210,7 +210,18 @@ def test_flatpak_proxy_uses_only_instance_pids(twins, monkeypatch, tmp_path):
     assert worker("paste_focus", ref=ref)["result"] is None
 
 
-def run_paste(chrome, monkeypatch, phase, disturb, text="x", *, deadline=24.0, on_press=None):
+def run_paste(
+    chrome,
+    monkeypatch,
+    phase,
+    disturb,
+    text="x",
+    *,
+    deadline=24.0,
+    on_press=None,
+    snapshot=None,
+    before_ctrl=None,
+):
     engine = AutomationEngine()
     keys = []
     ctrl, vee = inputs.chord_keycodes("ctrl+v")
@@ -246,10 +257,26 @@ def run_paste(chrome, monkeypatch, phase, disturb, text="x", *, deadline=24.0, o
     monkeypatch.setattr(inp, "check_not_held", lambda *a, **kw: None)
     monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
     monkeypatch.setattr(engine, "_session_env", dict)
+    from kwin_mcp import geometry
+
+    def run(op, **kw):
+        response = ax._handle_request(dict(op=op, **kw))
+        if before_ctrl and op == "paste_focus" and "insert" in kw:
+            before_ctrl()
+        return response
+
+    def gateway(_request):
+        if keys and keys[-1] == (ctrl, 1):
+            pytest.fail("gateway subprocess under Ctrl")
+        return {"ok": True, "result": view}
+
+    monkeypatch.setattr(engine, "_run_atspi", run)
+    monkeypatch.setattr(engine, "_run_kwin_query", gateway)
     monkeypatch.setattr(
-        engine, "_run_atspi", lambda op, **kw: ax._handle_request(dict(op=op, **kw))
+        geometry,
+        "paste_snapshot",
+        snapshot or (lambda _: (view["current"], view["active"], chrome.windows)),
     )
-    monkeypatch.setattr(engine, "_run_kwin_query", lambda _: {"ok": True, "result": view})
     reply = engine._paste_key(
         dict(window_id="target", workspace="desk", deadline=deadline, keys="ctrl+v", text=text)
     )
@@ -1063,10 +1090,13 @@ def test_late_ctrl_guard_cannot_answer_next_request(monkeypatch):
         assert engine._run_atspi("resolve", retry=False, timeout_s=0.2)["result"] == "resolved"
 
 
-def test_ctrl_guard_is_bound_to_one_full_check(chrome):
+def test_ctrl_guard_is_bound_to_one_full_check(chrome, monkeypatch):
+    from kwin_mcp import geometry
+
+    monkeypatch.setattr(geometry, "paste_snapshot", lambda _: ("desk", "target", chrome.windows))
     chrome.activate()
     ref = worker("paste_focus")["result"]
     assert ref
     assert worker("paste_focus", ref=ref, insert="x")["result"] == ref
-    assert worker("paste_guard", ref=ref, deadline=11.6)["result"]
-    assert not worker("paste_guard", ref=ref, deadline=11.6)["result"]
+    assert worker("paste_guard", ref=ref, deadline=11.6, workspace="desk")["result"]
+    assert not worker("paste_guard", ref=ref, deadline=11.6, workspace="desk")["result"]

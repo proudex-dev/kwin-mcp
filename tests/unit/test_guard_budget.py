@@ -79,3 +79,26 @@ def test_keyboard_replacement_wait_ends_with_guard(monkeypatch, deadline):
     assert reply["dispatch"] == "rejected"
     assert keys == [(ctrl, 1), (ctrl, 0)]
     assert waits == pytest.approx([0.115 if deadline == 11 else 0.29])
+
+
+@pytest.mark.parametrize("deadline", [1, 1.0])
+def test_worker_reads_one_complete_snapshot_with_remaining_budget(monkeypatch, deadline):
+    import json
+
+    from .test_kwin_script_render import _record
+
+    calls = []
+    monkeypatch.setattr(core.time, "monotonic", lambda: 0.875)
+
+    def report(script, timeout):
+        calls.append(timeout)
+        assert all(name in script for name in ("currentDesktop", "activeWindow", "windowList"))
+        return json.dumps(
+            {"current": "d", "active": "w", "windows": [_record("w"), _record("x", deleted=True)]}
+        )
+
+    monkeypatch.setattr(geometry, "run_kwin_script", report)
+    current, active, windows = geometry.paste_snapshot(deadline)
+    assert (current, active) == ("d", "w")
+    assert [w["id"] for w in windows] == ["w", "x"]
+    assert calls == [0.125]
