@@ -2074,14 +2074,19 @@ def _check_paste_toplevels(
             if "focused" in states:
                 raise ActivationRefusedError("activation_conflict")
             unclaimed = rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window"
-            # Only a retained, windowless omnibox surface can have local
-            # document focus here. The full walk must also rule out editors.
+            # The descendant walk records editors below the top-level only.
+            if "editable" in states and top not in limits.editable_tops:
+                limits.editable_tops.append(top)
+            # A retained, windowless frame can have local document focus
+            # when the bound field is an omnibox entry with no KWin dropdown.
+            # The full walk must also rule out editors.
             # A full post_focus sample cannot tell us whether this walk
             # ignored local focus. Fall back to the strict walk in that case.
             before = len(limits.post_focus)
             omnibox = (
                 not held
                 and field_node is not None
+                and dropdown is None
                 and role == "frame"
                 and rect is not None
                 and unclaimed
