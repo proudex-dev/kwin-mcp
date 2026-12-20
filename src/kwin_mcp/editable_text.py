@@ -31,6 +31,9 @@ FOCUS_REASONS = frozenset(
         "focus_unreadable",
         "focus_not_reported",
         "multiple_focused",
+        "popup_foreign",
+        "popup_unlinked",
+        "popup_focused",
     }
 )
 
@@ -43,15 +46,20 @@ class FocusDiagnostics:
     focused: int = 0
     unreadable: int = 0
     text_digest: str | None = None
+    post_detail: str = ""
 
 
-def _paste_digest(node: Any, role: str, insert: str | None) -> str | None:
+def _paste_digest(node: Any, role: str, insert: str | None, *, proxy: bool = False) -> str | None:
     """Fingerprint the expected edit before dispatch or the actual field after it."""
     from kwin_mcp.accessibility import Atspi, _fresh_states
 
     try:
         states = _fresh_states(node)
-        if role.casefold() == "password text" or "protected" in states or "focused" not in states:
+        if (
+            role.casefold() == "password text"
+            or "protected" in states
+            or (not proxy and "focused" not in states)
+        ):
             return None
         reader = node.get_text_iface()
         if reader is None:
@@ -117,7 +125,12 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
 
         def observe(node: Any, role: str) -> None:
             if after or "insert" in request:
-                report.text_digest = _paste_digest(node, role, request.get("insert"))
+                report.text_digest = _paste_digest(
+                    node,
+                    role,
+                    request.get("insert"),
+                    proxy=after and limits.field_focus_proxy is not None,
+                )
 
         resolved = _resolve_refs(
             [ref],
@@ -132,9 +145,10 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
             report.reason = "focus_ref_stale"
         elif info.window_id != window_id:
             report.reason = "focus_unmapped"
-        elif "focused" not in info.states:
+        elif "focused" not in info.states and limits.field_focus_proxy is None:
             report.reason = "focus_changed"
         else:
+            report.post_detail = limits.post_detail
             if limits.paste_guard is not None:
                 _REFS.paste_guard = (window_id, ref, limits.paste_guard)
             return ref

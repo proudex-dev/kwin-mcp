@@ -639,6 +639,8 @@ def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
         return
     assert keys == [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
     assert timings["pre_ctrl"] == 50 and timings["ctrl_to_v"] == 40
+    if fault in {"post_focus", "final_focus"}:
+        assert reply.pop("post_focus_detail") == "focus_changed"
     assert reply == (
         {"dispatch": "uncertain", "subreason": fault} if fault else {"dispatch": "confirmed"}
     )
