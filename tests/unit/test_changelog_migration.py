@@ -209,6 +209,8 @@ def test_changelog_1_0_0_migration_table() -> None:
     version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
         "version"
     ]
+    # The upstream migration entry tracks the public version without local build metadata.
+    version = version.partition("+")[0]
     assert re.fullmatch(rf"\[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}", heading), heading
     assert version == "1.0.0"
     categories = _sections(body, 3)

@@ -31,6 +31,7 @@ Usage: `echo '{"op": "windows"}' | python -m kwin_mcp.geometry`
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import logging
 import os
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from kwin_mcp.models import Rect, Window, WindowKind, WindowSelector
 
 SINK_NAME = "io.github.kwin_mcp.Geometry"
+_REPLY_SEQUENCE = itertools.count()
 SINK_PATH = "/geometry"
 
 
@@ -646,7 +648,8 @@ def run_kwin_script(
     bus = dbus.bus.BusConnection(address) if address else dbus.SessionBus()
     # The sink name embeds the pid so concurrent queries (e.g. one inside the
     # AT-SPI subprocess and one in the geometry subprocess) cannot collide.
-    sink_name = f"{SINK_NAME}.p{os.getpid()}"
+    # A late reply must never satisfy another read by a persistent worker.
+    sink_name = f"{SINK_NAME}.p{os.getpid()}.r{next(_REPLY_SEQUENCE)}"
     # Both references must outlive the wait: dropping the BusName releases the
     # well-known name, and dropping the object unexports it, either of which
     # makes KWin's callDBus land nowhere.
