@@ -52,3 +52,50 @@ os._exit(3)
     assert reader.serve() == 3
     assert len(unloaded) == 1
     assert not unloaded[0].parent.parent.exists()
+
+
+@pytest.mark.parametrize("fault", [None, "duplicate", "missing_active", "wrong_desktop"])
+def test_observer_contract(monkeypatch: pytest.MonkeyPatch, fault: str | None) -> None:
+    from .test_kwin_script_render import _record
+
+    calls = []
+
+    def connect(self, *, observe):
+        assert observe
+        self._session = SimpleNamespace(is_running=True)
+
+    def report(script, *, read_only):
+        assert read_only
+        calls.append(script)
+        key = str(len(calls))
+        record = _record(key, active=True, normal=True)
+        return json.dumps(
+            dict(
+                active=None if fault == "missing_active" else key,
+                desktops=["d1"],
+                current="d2" if fault == "wrong_desktop" else "d1",
+                windows=[record, record] if fault == "duplicate" else [record],
+            )
+        )
+
+    detached = []
+    output = io.StringIO()
+    monkeypatch.setattr(observer._Observer, "session_connect", connect)
+    monkeypatch.setattr(observer._Observer, "session_stop", lambda self: detached.append(True))
+    monkeypatch.setattr(geometry, "run_kwin_script", report)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("read\nread\n"))
+    monkeypatch.setattr(sys, "stdout", output)
+    if fault:
+        with pytest.raises(ValueError):
+            observer._worker()
+        assert not output.getvalue()
+    else:
+        observer._worker()
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        assert [reply["active_window_id"] for reply in replies] == ["1", "2"]
+        for reply in replies:
+            (window,) = reply["windows"]
+            assert "caption" not in window
+            assert window["id"] == reply["active_window_id"]
+            assert window["app_id"] == "x11-app"
+    assert detached == [True]
