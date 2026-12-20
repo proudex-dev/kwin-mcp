@@ -47,11 +47,11 @@ A missing reply leaves the outcome unknown. Never replay the mutation.
 
 For identical Chrome, Chromium or unknown-toolkit frames, you must switch
 from another window outside the identical group. Wait until every matching
-frame is inactive and has no focused descendant before switching to the
-target. A direct switch between twins cannot establish identity, even if
-the departure and arrival notifications appear in order. A unique
-candidate skips the subtree scan. Preparation budgets one second including
-discovery. A late preparation reply is discarded without resetting the worker.
+frame is inactive and has no focused input or competing control before
+switching to the target. A direct switch between twins cannot establish
+identity, even if the departure and arrival notifications appear in order.
+A unique candidate skips the preparation scan. Preparation budgets one
+second including discovery. A late preparation reply is discarded without resetting the worker.
 
 KWin must change the active window to the target and confirm it on readback.
 The worker requires a frame activation or positive active-state event strictly
@@ -64,13 +64,26 @@ changed candidates or an incomplete event history prevent reuse.
 
 Qt and GTK can instead supply a single live, showing active frame on both
 observations. Chrome and unknown toolkits still need the event evidence.
-Both paths require exactly one focused descendant across matching subtrees,
-in the selected frame. The worker checks ancestry, process, geometry and
-both KWin snapshots. It pins the frame, focused object and evidence to the
-ref. Each recheck, including before Ctrl and V, uses one Collection query
-per supported frame, with a bounded walk when unavailable. Incomplete
-walks refuse. Ordinary queries, actions and explicit-element inspection
-retain conservative window matching.
+The worker checks ancestry, process, geometry and both KWin snapshots.
+It pins the frame, focused object and evidence to the ref.
+
+## Field selection and rechecks
+
+For every paste, including a uniquely mapped window, the KWin target must
+be active on both snapshots. Exactly one focused input across all candidate
+trees must belong to the independently selected frame. An editable state
+counts on any document or editor. Text, entry, password text, edit bar and
+paragraph roles also count without that state. A focused dialog, popup, menu
+or competing control blocks paste.
+
+Chrome can retain focus on non-editable documents in inactive windows.
+The worker ignores passive document and container focus for field selection
+and keeps searching their children. Collection positives can expose conflicts
+early. Even an apparently valid match may omit another input, and an empty
+result may miss the entire focus set. Preparation, binding and each recheck
+before Ctrl and V therefore use a bounded walk before accepting a frame.
+Ordinary queries, actions and explicit-element inspection keep their existing
+matching rules.
 
 KWin and AT-SPI have no shared surface identifier. Receipt time cannot prove
 event generation time. Delayed or missing signals can cause refusals, and
@@ -79,29 +92,30 @@ switch directions with distinct and identical frames, including rapid switches
 and heavy pages. Stop on any mismatched binding. Verify the intended field
 before submission.
 
-The initial binding scans for exactly one focused accessible, even if a
+The initial binding scans for exactly one focused input, even if a
 match appears early. It allows up to 20,000 nodes and 8 seconds, reserving
 1 second for the stability check and IPC inside the transaction deadline.
-Rechecks use the same ref and keep the 2-second IPC cap. A slow individual
-bus call can still exhaust the IPC timeout.
+Rechecks use the same ref, a 1.5-second walk and a 2-second IPC cap. A slow
+individual bus call can still exhaust the IPC timeout.
 
 On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
 both its receipt and audit. Codes contain no window titles or pasted data.
 
 - `activation_switch_required` means a matching peer was active in KWin or
-  a matching frame still reported active state or focus during preparation.
+  a matching frame still reported active state or input focus during preparation.
   Switch to a distinct window, let focus settle, then focus the target via
   the gateway and verify the intended field before retrying.
 - `activation_missing` means no confirmed transition or qualifying notification.
   `activation_expired` means an event or the binding exceeded its time window.
   `activation_conflict` covers competing events, lost history and inconsistent
-  active state. `activation_mismatch` means the event source, eligible frames
-  or focus owner did not agree. Older gateway allowlists may report
-  `backend_reason_unavailable` for these codes.
+  active state, overlays or an input in the wrong frame. `activation_mismatch`
+  means the event source or eligible frames did not agree. Older gateway
+  allowlists may report `backend_reason_unavailable` for these codes.
 - `ambiguous_frames` or `focus_unmapped` means the target could not be bound.
-- `focus_not_reported` means a mapped frame had no reported focus. Check
-  `multiple_focused` and `focus_unreadable` separately.
+- `focus_not_reported` means a mapped frame had no focused input.
+  `multiple_focused` indicates competing inputs or duplicate matches.
+  `focus_unreadable` includes an incomplete or truncated focus walk.
 - `walk_truncated` means a time or node limit stopped discovery, even if a
   focused element was found. `atspi_timeout` means the worker did not reply in time.
 - `clipboard_not_ready` and `selection_not_owned` distinguish helper readiness
