@@ -31,21 +31,53 @@ keys it already pressed. The recovery acknowledgment can also wait for the
 tool thread to drain. Requests addressed to a previous backend generation
 are rejected before dispatch, including after a restart.
 
-## Identical browser windows
+## Identical windows
 
-For private paste only, a same-process frame ambiguity can be resolved when
-KWin reports the exact target as active and AT-SPI reports a single active,
-showing, non-defunct top-level matching its caption and geometry. Both are
-checked again after mapping. Ordinary element queries and the initial
-inspection for an explicit element still use conservative window matching.
+The matching workstation-mcp gateway routes exact window focus and the
+activation after app launch through private `window_focus_cas` on the same
+keep-alive server as `paste_key`. A gateway that runs its own KWin script
+cannot establish this evidence. An older backend without this entry must
+refuse gateway focus. The public `window_focus` tool still works directly.
 
-There is no shared surface identifier. After switching between identical
-siblings, Chrome can still report the old frame as active. In that case
-KWin routes keys to its focused window, but AT-SPI may supply focus evidence
-from the sibling. A field change inside the target could go undetected and
-the paste could reach an unintended field there. During acceptance, switch
-between identical windows across workspaces and verify that AT-SPI activation
-follows KWin. Read the intended field back before submitting anything.
+The gateway sends the target ID, expected desktop and active ID (possibly
+null), and a host-monotonic deadline. One KWin script checks the deadline
+and expected pair before assigning the target. Only a matching readback
+returns a confirmed focus pair. A mismatch or refusal makes no assignment.
+A missing reply leaves the outcome unknown. Never replay the mutation.
+
+For identical Chrome, Chromium or unknown-toolkit frames, you must switch
+from another window outside the identical group. Wait until every matching
+frame is inactive and has no focused descendant before switching to the
+target. A direct switch between twins cannot establish identity, even if
+the departure and arrival notifications appear in order. A unique
+candidate skips the subtree scan. Preparation budgets one second including
+discovery. A late preparation reply is discarded without resetting the worker.
+
+KWin must change the active window to the target and confirm it on readback.
+The worker requires a frame activation or positive active-state event strictly
+after the script reply and within two seconds. For the Qt/GTK event
+fallback from an identical peer, another matching frame must first report
+deactivation or loss of active state after the reply. A focused event alone never suffices.
+Re-focusing an active target preserves existing evidence without renewing
+its three-minute lifetime. Worker replacement, contradictory transitions,
+changed candidates or an incomplete event history prevent reuse.
+
+Qt and GTK can instead supply a single live, showing active frame on both
+observations. Chrome and unknown toolkits still need the event evidence.
+Both paths require exactly one focused descendant across matching subtrees,
+in the selected frame. The worker checks ancestry, process, geometry and
+both KWin snapshots. It pins the frame, focused object and evidence to the
+ref. Each recheck, including before Ctrl and V, uses one Collection query
+per supported frame, with a bounded walk when unavailable. Incomplete
+walks refuse. Ordinary queries, actions and explicit-element inspection
+retain conservative window matching.
+
+KWin and AT-SPI have no shared surface identifier. Receipt time cannot prove
+event generation time. Delayed or missing signals can cause refusals, and
+correlated stale state and events remain a risk. Before live use, check both
+switch directions with distinct and identical frames, including rapid switches
+and heavy pages. Stop on any mismatched binding. Verify the intended field
+before submission.
 
 The initial binding scans for exactly one focused accessible, even if a
 match appears early. It allows up to 20,000 nodes and 8 seconds, reserving
@@ -57,6 +89,16 @@ On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
 both its receipt and audit. Codes contain no window titles or pasted data.
 
+- `activation_switch_required` means a matching peer was active in KWin or
+  a matching frame still reported active state or focus during preparation.
+  Switch to a distinct window, let focus settle, then focus the target via
+  the gateway and verify the intended field before retrying.
+- `activation_missing` means no confirmed transition or qualifying notification.
+  `activation_expired` means an event or the binding exceeded its time window.
+  `activation_conflict` covers competing events, lost history and inconsistent
+  active state. `activation_mismatch` means the event source, eligible frames
+  or focus owner did not agree. Older gateway allowlists may report
+  `backend_reason_unavailable` for these codes.
 - `ambiguous_frames` or `focus_unmapped` means the target could not be bound.
 - `focus_not_reported` means a mapped frame had no reported focus. Check
   `multiple_focused` and `focus_unreadable` separately.

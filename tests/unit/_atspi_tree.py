@@ -174,7 +174,7 @@ def install(
             ScrollType=types.SimpleNamespace(ANYWHERE="anywhere"),
         ),
     )
-    monkeypatch.setattr(accessibility, "_kwin_windows", lambda: (list(windows), ""))
+    monkeypatch.setattr(accessibility, "_kwin_windows", lambda *_: (list(windows), ""))
     monkeypatch.setattr(accessibility, "_read_output_scales", lambda: scales)
     monkeypatch.setattr(accessibility, "_REFS", _RefTable(generation=1))
     return invoked
