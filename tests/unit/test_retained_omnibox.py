@@ -31,6 +31,8 @@ VETOES = (
 def replay(browser, monkeypatch, changes=(), *, textarea=False):
     field = browser.field
     field.states.append("editable")
+    if "field_role" in changes:
+        field.role = "text"
     if not textarea and "plain" not in changes:
         field.states.append("supports-autocompletion")
     body = Node(
@@ -43,13 +45,19 @@ def replay(browser, monkeypatch, changes=(), *, textarea=False):
     # Snapshot 4 has a focused web entry and no competing focus in top 17.
     top = Node(
         "retained",
-        "frame",
+        "window" if "top_role" in changes else "frame",
         (0, 0, 1607, 458 if textarea else 178),
         parent=browser.app,
         states=["visible", "showing"],
     )
     if "new" not in changes:
         browser.app.children.append(top)
+    filler = None
+    if "full_sample" in changes:
+        filler = Node(
+            "", "frame", (0, 0, 1607, 89), parent=browser.app, states=["visible", "showing"]
+        )
+        browser.app.children.append(filler)
     browser.activate()
     field.text = "ab"
     monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
@@ -90,17 +98,42 @@ def replay(browser, monkeypatch, changes=(), *, textarea=False):
             monkeypatch.setattr(doc, "get_child_count", lambda: 100000)
         if "blur" in changes:
             field.states.remove("focused")
+        if "field_readonly" in changes:
+            field.states.remove("editable")
+        if filler is not None:
+            filler.children = [
+                Node("", "document web", states=["focused"], parent=filler)
+                for _ in range(ax._MAX_POST_FOCUS)
+            ]
 
     reply, keys = run_paste(browser, monkeypatch, "v", transfer)
     assert len(keys) == 4
-    return reply["dispatch"]
+    return reply["dispatch"], reply.get("post_focus_detail", "")
 
 
 @pytest.mark.parametrize("textarea", [False, True])
 def test_snapshot_confirmation(chrome, monkeypatch, textarea):  # noqa: F811
-    assert replay(chrome, monkeypatch, textarea=textarea) == "confirmed"
+    assert replay(chrome, monkeypatch, textarea=textarea) == ("confirmed", "")
 
 
 @pytest.mark.parametrize("changes", [c for n in (1, 2) for c in combinations(VETOES, n)])
 def test_each_veto_survives_mutation(chrome, monkeypatch, changes):  # noqa: F811
-    assert replay(chrome, monkeypatch, changes) == "uncertain"
+    # Active or focused top-levels are rejected before their children are read.
+    if "truncated" in changes and not {"active", "focused"}.intersection(changes):
+        detail = "focus_unreadable"
+    else:
+        detail = "activation_conflict"
+    assert replay(chrome, monkeypatch, changes) == ("uncertain", detail)
+
+
+@pytest.mark.parametrize(
+    ("change", "detail"),
+    [
+        ("top_role", "activation_conflict"),
+        ("field_role", "activation_conflict"),
+        ("field_readonly", "activation_conflict"),
+        ("full_sample", "focus_unmapped"),
+    ],
+)
+def test_retained_focus_requires_omnibox_evidence(chrome, monkeypatch, change, detail):  # noqa: F811
+    assert replay(chrome, monkeypatch, (change,)) == ("uncertain", detail)
