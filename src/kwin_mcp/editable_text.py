@@ -110,6 +110,7 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
     if ref is not None:
         limits.start()
         after = request.get("after_paste", False)
+        limits.arm_paste = not after and "insert" in request
 
         def observe(node: Any, role: str) -> None:
             if after or "insert" in request:
@@ -131,6 +132,8 @@ def _paste_focus(request: dict[str, Any], report: FocusDiagnostics) -> str | Non
         elif "focused" not in info.states:
             report.reason = "focus_changed"
         else:
+            if limits.paste_guard is not None:
+                _REFS.paste_guard = (window_id, ref, limits.paste_guard)
             return ref
         return None
     try:

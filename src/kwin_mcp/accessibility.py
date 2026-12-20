@@ -134,6 +134,8 @@ _WINDOWS_CHANGED_SETTLE_S = 1.0
 
 # Entries of the ref table; the least recently used ref is evicted beyond it.
 REF_TABLE_CAPACITY = 4096
+# Bound additional peer state reads independently of page size.
+_MAX_PASTE_PEERS = 8
 
 _REF_PATTERN = re.compile(r"e(\d+)\.(\d+)")
 
@@ -247,6 +249,7 @@ class _RefTable:
         self.capacity = capacity
         self._entries: OrderedDict[str, _RefEntry] = OrderedDict()
         self._counter = 0
+        self.paste_guard: tuple[str, str, Callable[[float], bool]] | None = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -331,6 +334,9 @@ class _WalkLimits:
     unreadable: int = 0
     paste_mapping_error: str = ""
     post_paste_field: Any | None = None
+    arm_paste: bool = False
+    paste_guard: Callable[[float], bool] | None = None
+    idle_editors: list[Any] = field(default_factory=list)
 
     def start(self) -> None:
         """Reset the counters and start the clock for a new walk."""
@@ -1542,6 +1548,15 @@ def _focused_descendants(
             if not limits.admit():
                 raise ActivationRefusedError("focus_unreadable")
             states = _fresh_states(node)
+            # Retain a constant-size veto for conflicting editable peers even
+            # when Collection is empty. Never enumerate descendants under Ctrl.
+            if (
+                limits.arm_paste
+                and "editable" in states
+                and "focused" not in states
+                and len(limits.idle_editors) < _MAX_PASTE_PEERS
+            ):
+                limits.idle_editors.append(node)
             if "focused" in states:
                 kind = _focus_kind(node.get_role_name(), states, chromium)
                 hint = (node, depth, kind)
@@ -1839,6 +1854,8 @@ def _check_paste_toplevels(
     pids: frozenset[int],
     target: str,
     limits: _WalkLimits,
+    *,
+    held: bool = False,
 ) -> tuple[KWinWindow | None, Any | None]:
     """Check native overlays and identify any post-transfer completion."""
     deadline = limits.deadline
@@ -1920,7 +1937,9 @@ def _check_paste_toplevels(
         if top != frame and owner is None and window is None and reason != "ambiguous":
             # Even Chromium document focus vetoes this exception. Showing
             # alone is unreliable for retained omnibox and toolkit popups.
-            if "focused" in states or _focused_descendants(top, limits, chromium=False):
+            if "focused" in states or (
+                not held and _focused_descendants(top, limits, chromium=False)
+            ):
                 raise ActivationRefusedError("activation_conflict")
             continue
         if top == frame:
@@ -1976,25 +1995,36 @@ def _bind_paste_focus(
         raise ActivationRefusedError("activation_conflict")
 
     verify_frame = mapping.verify_frame
+    if limits.arm_paste:
+        counts = [top.get_child_count() for top in children]
+        original_role = field_node.get_role_name()
+        editable = "editable" in _fresh_states(field_node)
 
-    def verify(after: list[KWinWindow]) -> bool:
+    def verify(
+        after: list[KWinWindow], budget: _WalkLimits = limits, *, held: bool = False
+    ) -> bool:
         try:
             if [w["id"] for w in after if w["active"]] != [target]:
                 return False
             node = field_node
             ancestors = []
             for _ in range(depth - 1):
-                if time.monotonic() >= limits.deadline:
+                if time.monotonic() >= budget.deadline:
                     return False
                 node = node.get_parent()
                 ancestors.append(node)
             if node != frame:
                 return False
-            current = _toplevels(app, limits)
+            current = _toplevels(app, budget)
             if frame.get_parent() != app:
                 return False
+            if held:
+                if current != children or [top.get_child_count() for top in children] != counts:
+                    return False
+                if any("focused" in _fresh_states(peer) for peer in limits.idle_editors):
+                    return False
             mapping.completion, extra = _check_paste_toplevels(
-                current, frame, after, pids, target, limits
+                current, frame, after, pids, target, budget, held=held
             )
             if current != children and (
                 extra is None or [top for top in current if top != extra] != children
@@ -2002,20 +2032,41 @@ def _bind_paste_focus(
                 return False
             # Ordinary mappings have no separate frame verifier. Even a
             # stable list of proxies can change which one matches the target.
-            if verify_frame is None and _candidates(current, pids, window, limits) != [frame]:
+            if verify_frame is None and _candidates(current, pids, window, budget) != [frame]:
                 return False
             if verify_frame is not None and not verify_frame(current):
                 return False
             ancestors.reverse()
-            states = _fresh_states(field_node)
-            _check_native_ancestors(ancestors[1:], field_node, states, qt, limits.deadline)
+            states = _fresh_states(field_node) if qt else []
+            _check_native_ancestors(ancestors[1:], field_node, states, qt, budget.deadline)
+            role = field_node.get_role_name()
+            final = _fresh_states(field_node)
             return (
-                "focused" in states
-                and _focus_kind(field_node.get_role_name(), states, chromium) == "input"
-                and time.monotonic() < limits.deadline
+                "focused" in final
+                and (not held or role == original_role)
+                and (not held or not editable or "editable" in final)
+                and ("editable" not in states or "editable" in final)
+                and _focus_kind(role, final, chromium) == "input"
+                and time.monotonic() < budget.deadline
             )
         except Exception:
             return False
+
+    if limits.arm_paste:
+        baseline = {_window_key(w) for w in kwin if w["pid"] in pids}
+
+        def guard(deadline: float) -> bool:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            after, error = _kwin_windows(remaining)
+            if error or _window_pids(app.get_process_id(), after) != pids:
+                return False
+            if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
+                return False
+            return verify(after, _WalkLimits(deadline=deadline), held=True)
+
+        limits.paste_guard = guard
 
     mapping.focused = field_node, depth
     mapping.verify_active = verify
@@ -2578,6 +2629,18 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     fine and the text is meant for the caller as it is.
     """
     op = request.get("op", "")
+    # Only the immediate next worker request can use a completed pre-Ctrl scan.
+    pending, _REFS.paste_guard = _REFS.paste_guard, None
+    if op == "paste_guard":
+        try:
+            valid = (
+                pending is not None
+                and pending[:2] == (request["window_id"], request["ref"])
+                and pending[2](request["deadline"])
+            )
+        except Exception:
+            valid = False
+        return {"ok": True, "result": valid}
 
     if op == "query":
         try:

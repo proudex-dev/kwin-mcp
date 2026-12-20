@@ -153,6 +153,9 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
 
     def focus(op, **fields):
         nonlocal first_focus
+        if op == "paste_guard":
+            assert 0 < fields["timeout_s"] <= 0.300 and not fields["retry"]
+            return {"result": True}
         if disturbance == "none":
             assert fields["timeout_s"] > 8 and not fields["retry"]
         assert op == "paste_focus" and fields["window_id"] == "exact" and fields["ref"] == "e1.1"
@@ -164,7 +167,7 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     monkeypatch.setattr(inputs.time, "sleep", sleep)
     inp = object.__new__(inputs.InputBackend)
     inp._client = SimpleNamespace(
-        _live_device=lambda _role: 1,
+        _live_device=lambda _role, **kwargs: 1,
         _emit_key=lambda _device, code, state: keys.append((code, state)),
         keyboard_key=lambda code, state: keys.append((code, state)),
     )
@@ -172,8 +175,8 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     monkeypatch.setattr(
         inp,
         "paste_offer",
-        lambda _text, _env, key, deadline, guard, after_transfer: inp.guarded_paste_key(
-            key, deadline, guard
+        lambda _text, _env, key, deadline, guard, after_transfer, held_guard: inp.guarded_paste_key(
+            key, deadline, guard, held_guard=held_guard
         ),
     )
     monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
@@ -446,3 +449,42 @@ def test_invalid_paste_fence_and_expired_deadline_are_diagnosed(caplog):
     asyncio.run(exercise())
     assert "invalid_fence" in caplog.text and "deadline_expired" in caplog.text
     assert "private_fixture" not in caplog.text
+
+
+@pytest.mark.parametrize("overrun", [False, True])
+def test_shift_paste_shares_one_deadline_through_ownership_and_guard(monkeypatch, overrun):
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(inputs.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(inputs.time, "sleep", lambda s: setattr(clock, "now", clock.now + s))
+    keys = []
+    steps = []
+    inp = object.__new__(inputs.InputBackend)
+    client = SimpleNamespace(
+        _live_device=lambda _role, **kwargs: 1,
+        _emit_key=lambda _device, code, state: keys.append((code, state)),
+        keyboard_key=lambda code, state: keys.append((code, state)),
+    )
+
+    monkeypatch.setattr(inp, "_client", client, raising=False)
+
+    def full():
+        steps.append(("full", len(keys)))
+        clock.now += 5
+        return True
+
+    def owns(end):
+        steps.append(("owns", end))
+        clock.now += 0.15
+        return True
+
+    def guard(end):
+        steps.append(("guard", end))
+        clock.now += 0.14 if overrun else 0.10
+        return True
+
+    reply = inp.guarded_paste_key("ctrl+shift+v", 30.0, full, owns, held_guard=guard)
+    assert steps == [("full", 0), ("owns", 15.3), ("guard", 15.3)]
+    ctrl, shift, vee = inputs.chord_keycodes("ctrl+shift+v")
+    assert reply["dispatch"] == ("rejected" if overrun else "confirmed")
+    main = [] if overrun else [(vee, 1), (vee, 0)]
+    assert keys == [(ctrl, 1), (shift, 1), *main, (shift, 0), (ctrl, 0)]

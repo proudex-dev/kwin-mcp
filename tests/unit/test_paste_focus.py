@@ -5,9 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from kwin_mcp import accessibility
+from kwin_mcp import input as inputs
 from kwin_mcp.editable_text import paste_focus
 
 from ._atspi_tree import Node, install, kwin_window
+from .test_activation_binding import run_paste
 
 RECT = (0, 0, 800, 600)
 TARGET = {"window_id": "target"}
@@ -483,3 +485,94 @@ def test_field_focus_read_follows_final_frame_evidence(browser, monkeypatch):
     monkeypatch.setattr(Node, "get_state_set", observe)
     assert paste_focus({**TARGET, "ref": ref}) == ref
     assert reads[-1] is field
+
+
+@pytest.mark.parametrize("nodes", [50, 19_900])
+def test_ctrl_to_v_excludes_full_walk(ordinary, monkeypatch, nodes):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(accessibility.time, "sleep", lambda s: setattr(clock, "now", clock.now + s))
+    ordinary.frame.children.extend(Node("", parent=ordinary.frame) for _ in range(nodes))
+    original = Node.get_state_set
+    visits = 0
+
+    def slow(node):
+        nonlocal visits
+        clock.now += 0.0004
+        if node is ordinary.frame.children[-1]:
+            visits += 1
+        return original(node)
+
+    monkeypatch.setattr(Node, "get_state_set", slow)
+    stamps = []
+    run_paste(
+        ordinary,
+        monkeypatch,
+        "ctrl",
+        lambda _: None,
+        deadline=130,
+        on_press=lambda: stamps.append((clock.now, visits)),
+    )
+    (down, before), (vee, after) = stamps
+    assert before == after == 2
+    assert 0 < vee - down < 0.300
+
+
+@pytest.mark.parametrize("fault", ["slow", "parent", "editable", "top", "active", "window_set"])
+def test_ctrl_guard_releases_without_v(ordinary, monkeypatch, fault):
+    ordinary.field.role = "section"
+    ordinary.field.states.append("editable")
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: clock.now)
+
+    def disturb(_view):
+        if fault == "slow":
+            clock.now += 0.301
+        elif fault == "parent":
+            ordinary.field.parent = ordinary.app
+        elif fault == "editable":
+            ordinary.field.states.remove("editable")
+        elif fault == "top":
+            ordinary.app.children.append(Node("", "panel", parent=ordinary.app))
+        elif fault == "active":
+            ordinary.windows[0]["active"] = False
+        else:
+            ordinary.windows.append(kwin_window(42, "another", "", [0, 0, 400, 300]))
+
+    reply, keys = run_paste(ordinary, monkeypatch, "ctrl", disturb)
+    ctrl, _ = inputs.chord_keycodes("ctrl+v")
+    assert reply["dispatch"] == "rejected"
+    assert keys == [(ctrl, 1), (ctrl, 0)]
+
+
+@pytest.mark.parametrize("toolkit", ["Chromium", "Gecko", "Qt", "GTK", "unknown", None])
+@pytest.mark.parametrize("kind", ["entry", "section", "iframe", "document web", "text"])
+def test_ctrl_guard_rejects_focus_move(ordinary, monkeypatch, toolkit, kind):
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(ordinary.app, "get_toolkit_name", lambda: toolkit, raising=False)
+    other = Node("", "entry" if kind == "iframe" else kind, states=["editable"])
+    holder = Node("", "internal frame", children=[other]) if kind == "iframe" else other
+    holder.parent = ordinary.frame
+    ordinary.frame.children.append(holder)
+
+    def move(_view):
+        ordinary.field.states.clear()
+        other.states.append("focused")
+
+    reply, keys = run_paste(ordinary, monkeypatch, "ctrl", move)
+    ctrl, _ = inputs.chord_keycodes("ctrl+v")
+    assert reply["dispatch"] == "rejected"
+    assert keys == [(ctrl, 1), (ctrl, 0)]
+
+
+def test_ctrl_guard_does_not_walk_retained_top(ordinary, monkeypatch):
+    monkeypatch.setattr(accessibility.time, "monotonic", lambda: 10.0)
+    top = Node("", "panel", children=[Node("")], parent=ordinary.app)
+    ordinary.app.children.append(top)
+    ref = paste_focus(TARGET)
+    assert ref and paste_focus({**TARGET, "ref": ref, "insert": "x"}) == ref
+    monkeypatch.setattr(top, "get_child_at_index", lambda _: pytest.fail("walked retained tree"))
+    reply = accessibility._handle_request(
+        dict(op="paste_guard", window_id="target", ref=ref, deadline=10.3)
+    )
+    assert reply["result"] is True

@@ -534,7 +534,7 @@ class AutomationEngine:
         self._atspi_proc: subprocess.Popen[bytes] | None = None
         self._atspi_bus: str = ""
         self._atspi_buffer: bytes = b""
-        self._late_prepare: subprocess.Popen[bytes] | None = None
+        self._late_atspi_reply: subprocess.Popen[bytes] | None = None
         self._atspi_a11y: tuple[str, str] = ("", "")
         # Generation of the current AT-SPI worker; refs embed it (e<gen>.<n>).
         # Incremented on every spawn, so 0 means no worker was started yet.
@@ -686,10 +686,10 @@ class AutomationEngine:
         if stdin is None or stdout is None:
             raise _RequestNotSentError("AT-SPI2 worker has no pipes")
         deadline = time.monotonic() + timeout_s
-        if self._late_prepare is proc:
+        if self._late_atspi_reply is proc:
             # Never send a new request until its predecessor's entire line is gone.
             self._atspi_read(proc, deadline, heartbeat)
-            self._late_prepare = None
+            self._late_atspi_reply = None
         try:
             stdin.write(line)
             stdin.flush()
@@ -746,10 +746,26 @@ class AutomationEngine:
         last_error = ""
         sent = False
         prepare = op == "prepare_activation"
+        guard = op == "paste_guard"
         with contextlib.ExitStack() as stack:
-            if not self._atspi_lock.acquire(blocking=not prepare):
+            if not self._atspi_lock.acquire(blocking=not (prepare or guard)):
                 return {"ok": True, "result": False}
             stack.callback(self._atspi_lock.release)
+            if guard:
+                # Only the worker that completed the scan can authorize V. Never
+                # probe, spawn, retry or wait for worker teardown with Ctrl down.
+                proc = self._atspi_proc
+                end = kwargs.get("deadline")
+                if not isinstance(end, (int, float)):
+                    return {"ok": True, "result": False}
+                timeout_s = min(timeout_s, end - time.monotonic())
+                if proc is None or self._late_atspi_reply is not None or timeout_s <= 0:
+                    return {"ok": True, "result": False}
+                try:
+                    return self._atspi_exchange(proc, line, None, timeout_s)
+                except TimeoutError:
+                    self._late_atspi_reply = proc
+                    return {"ok": True, "result": False}
             attempts = 2 if retry else 1
             for attempt in range(attempts):
                 if attempt > 0:
@@ -775,7 +791,7 @@ class AutomationEngine:
                     if prepare:
                         # A blocking toolkit call may outlive the cooperative walk
                         # budget. Preserve unrelated refs and discard the late line.
-                        self._late_prepare = proc
+                        self._late_atspi_reply = proc
                         return {"ok": True, "result": False}
                     sent = True
                     last_error = f"AT-SPI2 query timed out after {timeout_s:g}s (op={op})"
@@ -819,7 +835,7 @@ class AutomationEngine:
         """
         proc = self._atspi_proc
         self._atspi_proc = None
-        self._late_prepare = None
+        self._late_atspi_reply = None
         self._atspi_bus = ""
         self._atspi_a11y = ("", "")
         self._atspi_buffer = b""
@@ -999,6 +1015,13 @@ class AutomationEngine:
 
     def _run_kwin_query(self, request: dict[str, object]) -> dict[str, Any]:
         """Run a KWin scripting query in a subprocess bound to the session bus."""
+        timeout = _KWIN_QUERY_TIMEOUT_S
+        request = request.copy()
+        end = request.pop("guard_deadline", None)
+        if isinstance(end, float):
+            timeout = min(timeout, end - time.monotonic())
+            if timeout <= 0:
+                return {"ok": False, "error": "Window guard expired"}
         try:
             result = subprocess.run(
                 [sys.executable, "-m", "kwin_mcp.geometry"],
@@ -1006,10 +1029,10 @@ class AutomationEngine:
                 env=self._session_env(),
                 capture_output=True,
                 text=True,
-                timeout=_KWIN_QUERY_TIMEOUT_S,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            return {"ok": False, "error": f"KWin query timed out after {_KWIN_QUERY_TIMEOUT_S}s"}
+            return {"ok": False, "error": f"KWin query timed out after {timeout:g}s"}
         if result.returncode != 0:
             return {"ok": False, "error": f"exit {result.returncode}: {result.stderr[:200]}"}
         try:
@@ -2303,10 +2326,13 @@ class AutomationEngine:
 
         reason = "input_unavailable"
 
-        def window_is_focused() -> bool:
+        def window_is_focused(end: float | None = None) -> bool:
             nonlocal reason
             reason = "window_query_failed"
-            reply = self._run_kwin_query({"op": "window_snapshot"})
+            request: dict[str, object] = {"op": "window_snapshot"}
+            if end is not None:
+                request["guard_deadline"] = end
+            reply = self._run_kwin_query(request)
             if not reply["ok"]:
                 return False
             view = reply["result"]
@@ -2372,6 +2398,25 @@ class AutomationEngine:
             reason = "session_unavailable"
             env = self._session_env()
 
+            def held_guard(end: float) -> bool:
+                nonlocal reason
+                if not window_is_focused(end):
+                    return False
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    reason = "deadline_expired"
+                    return False
+                reason = "focus_changed"
+                reply = self._run_atspi(
+                    "paste_guard",
+                    retry=False,
+                    timeout_s=remaining,
+                    deadline=end,
+                    window_id=fields["window_id"],
+                    ref=ref,
+                )
+                return self._atspi_result(reply) is True
+
             def target_unchanged(*, after: bool = False) -> bool:
                 try:
                     return window_is_focused() and focus_ref(ref, after=after) == ref
@@ -2388,6 +2433,7 @@ class AutomationEngine:
                 deadline,
                 target_unchanged,
                 after_transfer=lambda: target_unchanged(after=True),
+                held_guard=held_guard,
             )
         except Exception:
             return {"dispatch": "unknown"}

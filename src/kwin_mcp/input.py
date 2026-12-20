@@ -862,7 +862,7 @@ class EISClient:
         lost, self._lost_roles = self._lost_roles, set()
         return lost
 
-    def _live_device(self, role: str) -> int:
+    def _live_device(self, role: str, *, deadline: float | None = None) -> int:
         """Return the usable device for ``role``, waiting briefly for a replacement.
 
         Raises RuntimeError when the EIS connection closed or when the role's
@@ -885,7 +885,10 @@ class EISClient:
                     return device
                 msg = f"No {slot_role} device available from EIS"
                 raise RuntimeError(msg)
-            remaining = lost_at + _DEVICE_REPLACEMENT_TIMEOUT - time.monotonic()
+            end = lost_at + _DEVICE_REPLACEMENT_TIMEOUT
+            if deadline is not None:
+                end = min(end, deadline)
+            remaining = end - time.monotonic()
             if remaining <= 0:
                 msg = (
                     f"KWin removed the EIS {slot_role} device and no usable replacement "
@@ -1110,6 +1113,7 @@ class EISClient:
 _CLIPBOARD_MARGIN = 2.0
 _CLIPBOARD_READY_TIMEOUT = READY_BUDGET_S + _CLIPBOARD_MARGIN
 _CLIPBOARD_ARM_TIMEOUT = 2.0
+_PASTE_MODIFIER_TIMEOUT = 0.300
 _CLIPBOARD_TRANSFER_TIMEOUT = 4.0
 _CLIPBOARD_RELEASE_TIMEOUT = RELEASE_ROUNDTRIP_S + _CLIPBOARD_MARGIN
 _CLIPBOARD_EVENTS = frozenset(
@@ -1847,29 +1851,44 @@ class InputBackend:
         key: str,
         deadline: float,
         target_unchanged: Callable[[], bool],
-        owns_selection: Callable[[], bool] | None = None,
+        owns_selection: Callable[[float], bool] | None = None,
         before_paste: Callable[[], None] | None = None,
+        held_guard: Callable[[float], bool] | None = None,
     ) -> dict[str, str]:
         """Reject before the paste key if its guards or budget no longer hold."""
         *modifiers, keycode = chord_keycodes(key)
         pressed: list[int] = []
         dispatched = False
         result = {"dispatch": "confirmed"}
+        end = deadline
         try:
             for code in (*modifiers, keycode):
-                device = self._client._live_device("keyboard")
-                if code == keycode and owns_selection is not None and not owns_selection():
-                    return {"dispatch": "rejected", "reason": "selection_not_owned"}
+                device = (
+                    self._client._live_device("keyboard", deadline=end)
+                    if pressed and held_guard is not None
+                    else self._client._live_device("keyboard")
+                )
                 with key_fence():
-                    if time.monotonic() >= deadline:
+                    if time.monotonic() >= end:
                         return {"dispatch": "rejected", "reason": "deadline_expired"}
-                if not target_unchanged():
+                if code == keycode and owns_selection is not None and not owns_selection(end):
+                    return {"dispatch": "rejected", "reason": "selection_not_owned"}
+                if pressed and held_guard is not None:
+                    # Ctrl+Shift+V shares one budget and one final check.
+                    if code == keycode and not held_guard(end):
+                        return {"dispatch": "rejected", "reason": "target_changed"}
+                elif not target_unchanged():
                     return {"dispatch": "rejected", "reason": "target_changed"}
                 with key_fence():
-                    if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if now >= end:
                         return {"dispatch": "rejected", "reason": "deadline_expired"}
+                    if not pressed and modifiers:
+                        end = min(deadline, now + _PASTE_MODIFIER_TIMEOUT)
                     if code == keycode and before_paste is not None:
                         before_paste()
+                        if time.monotonic() >= end:
+                            return {"dispatch": "rejected", "reason": "deadline_expired"}
                     pressed.append(code)
                     dispatched = code == keycode
                     self._client._emit_key(device, code, _PRESSED)
@@ -1906,6 +1925,7 @@ class InputBackend:
         deadline: float,
         target_unchanged: Callable[[], bool],
         after_transfer: Callable[[], bool] | None = None,
+        held_guard: Callable[[float], bool] | None = None,
     ) -> dict[str, str]:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
         try:
@@ -1939,8 +1959,9 @@ class InputBackend:
                 chord,
                 deadline,
                 target_unchanged,
-                lambda: helper.owns_selection(deadline),
+                helper.owns_selection,
                 before_paste=mark_dispatch,
+                held_guard=held_guard,
             )
             if dispatch["dispatch"] != "confirmed":
                 return dispatch

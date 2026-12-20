@@ -210,7 +210,7 @@ def test_flatpak_proxy_uses_only_instance_pids(twins, monkeypatch, tmp_path):
     assert worker("paste_focus", ref=ref)["result"] is None
 
 
-def run_paste(chrome, monkeypatch, phase, disturb, text="x"):
+def run_paste(chrome, monkeypatch, phase, disturb, text="x", *, deadline=24.0, on_press=None):
     engine = AutomationEngine()
     keys = []
     ctrl, vee = inputs.chord_keycodes("ctrl+v")
@@ -218,6 +218,8 @@ def run_paste(chrome, monkeypatch, phase, disturb, text="x"):
 
     def emit(_device, code, state):
         keys.append((code, state))
+        if state and on_press:
+            on_press()
         if state and ((phase == "ctrl" and code == ctrl) or (phase == "v" and code == vee)):
             disturb(view)
 
@@ -236,7 +238,7 @@ def run_paste(chrome, monkeypatch, phase, disturb, text="x"):
     monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _: helper)
     inp = object.__new__(inputs.InputBackend)
     client = SimpleNamespace(
-        _live_device=lambda _: 1,
+        _live_device=lambda _, **kwargs: 1,
         _emit_key=emit,
         keyboard_key=lambda code, state: emit(1, code, state),
     )
@@ -249,7 +251,7 @@ def run_paste(chrome, monkeypatch, phase, disturb, text="x"):
     )
     monkeypatch.setattr(engine, "_run_kwin_query", lambda _: {"ok": True, "result": view})
     reply = engine._paste_key(
-        dict(window_id="target", workspace="desk", deadline=24.0, keys="ctrl+v", text=text)
+        dict(window_id="target", workspace="desk", deadline=deadline, keys="ctrl+v", text=text)
     )
     return reply, keys
 
@@ -1037,3 +1039,34 @@ def test_focus_change_during_pre_key_text_read_refuses(chrome, monkeypatch):
     reply, keys = run_paste(chrome, monkeypatch, "v", lambda _: None)
     assert reply["dispatch"] == "rejected"
     assert not keys
+
+
+def test_late_ctrl_guard_cannot_answer_next_request(monkeypatch):
+    import io
+    import os
+
+    engine = AutomationEngine()
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as stdout, os.fdopen(write, "wb", buffering=0) as replies:
+        proc = SimpleNamespace(stdout=stdout, stdin=io.BytesIO())
+        monkeypatch.setattr(engine, "_atspi_proc", proc)
+        monkeypatch.setattr(engine, "_ensure_atspi_worker", lambda *_: pytest.fail("worker probe"))
+        monkeypatch.setattr(
+            engine, "_teardown_atspi_worker", lambda: pytest.fail("worker teardown")
+        )
+        end = ax.time.monotonic() + 0.02
+        result = engine._run_atspi("paste_guard", retry=False, timeout_s=0.02, deadline=end)
+        assert not result["result"]
+        assert proc.stdin.getvalue()
+        replies.write(b'{"ok":true,"result":true}\n{"ok":true,"result":"resolved"}\n')
+        monkeypatch.setattr(engine, "_ensure_atspi_worker", lambda *_: proc)
+        assert engine._run_atspi("resolve", retry=False, timeout_s=0.2)["result"] == "resolved"
+
+
+def test_ctrl_guard_is_bound_to_one_full_check(chrome):
+    chrome.activate()
+    ref = worker("paste_focus")["result"]
+    assert ref
+    assert worker("paste_focus", ref=ref, insert="x")["result"] == ref
+    assert worker("paste_guard", ref=ref, deadline=11.6)["result"]
+    assert not worker("paste_guard", ref=ref, deadline=11.6)["result"]
