@@ -84,7 +84,8 @@ def test_superseded_input_receives_mcp_result_and_releases_modifiers(
                 assert not result.is_error
                 expected = {"dispatch": "superseded"}
                 if tool == "paste_key":
-                    expected["reason"] = "input_superseded"
+                    expected["reason"] = expected["subreason"] = "input_superseded"
+                    assert result.structured_content.pop("timings_ms")["total"] >= 0
                 assert result.structured_content == expected
                 assert result.content[0].text == "superseded"
                 assert keys == [(ctrl, 1), (ctrl, 0)]

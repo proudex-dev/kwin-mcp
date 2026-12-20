@@ -1703,15 +1703,17 @@ def _fence_fields(arguments: Any) -> tuple[str, int]:
     raise ToolError("Invalid input fence")
 
 
-def _input_receipt(fields: dict[str, str]) -> CallToolResult:
+def _input_receipt(fields: dict[str, Any]) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(text=fields.get("dispatch", "input fence"))], structured_content=fields
     )
 
 
-def _paste_receipt(fields: dict[str, str]) -> CallToolResult:
+def _paste_receipt(fields: dict[str, Any]) -> CallToolResult:
     if fields["dispatch"] == "superseded":
         fields = {**fields, "reason": "input_superseded"}
+    if fields["dispatch"] != "confirmed":
+        fields.setdefault("subreason", fields.get("reason", "backend_unknown"))
     if "reason" in fields:
         logging.getLogger(__name__).warning("paste_key refused reason=%s", fields["reason"])
     return _input_receipt(fields)

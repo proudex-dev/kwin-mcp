@@ -175,8 +175,8 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
     monkeypatch.setattr(
         inp,
         "paste_offer",
-        lambda _text, _env, key, deadline, guard, after_transfer, held_guard: inp.guarded_paste_key(
-            key, deadline, guard, held_guard=held_guard
+        lambda _text, _env, key, deadline, guard, after_transfer, held_guard, diagnostics: (
+            inp.guarded_paste_key(key, deadline, guard, held_guard=held_guard)
         ),
     )
     monkeypatch.setattr(engine, "_input_prologue", lambda: (inp, []))
@@ -207,7 +207,10 @@ def test_paste_key_checks_actual_focus_and_deadline(monkeypatch, disturbance):
         "deadline": "deadline_expired",
         "field": "focus_changed",
     }
-    assert engine._paste_key(request) == (
+    result = engine._paste_key(request)
+    assert result.pop("timings_ms")["total"] >= 0
+    assert result.pop("subreason") == reasons.get(disturbance, "expected_missing")
+    assert result == (
         # This stub dispatches keys without providing any readback.
         {"dispatch": "uncertain"}
         if disturbance == "none"
@@ -344,20 +347,25 @@ def test_fence_advance_supersedes_an_in_flight_paste_and_restart_rejects_it(monk
             assert advanced.structured_content == {**binding, "token": "2"}
         finally:
             resume.set()
-        assert (await original).structured_content == {
+        receipt = (await original).structured_content
+        assert receipt.pop("timings_ms")["total"] >= 0
+        assert receipt == {
             "dispatch": "superseded",
             "reason": "input_superseded",
+            "subreason": "input_superseded",
         }
         assert keys == ([(ctrl, 1), (ctrl, 0)] if paused == "before_v" else [])
         keys.clear()
         assert (await server.call_tool("paste_key", fields)).structured_content == {
             "dispatch": "superseded",
             "reason": "input_superseded",
+            "subreason": "input_superseded",
         }
         restarted = build_server(engine=engine)
         assert (await restarted.call_tool("paste_key", fields)).structured_content == {
             "dispatch": "superseded",
             "reason": "input_superseded",
+            "subreason": "input_superseded",
         }
         replacement = await restarted.call_tool(
             "input_fence", {**binding, "token": "3", "drain": True}
@@ -381,7 +389,10 @@ def test_offer_refusal_identifies_failed_guard(monkeypatch, failure):
     )
     monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _: helper)
     inp = object.__new__(inputs.InputBackend)
-    assert inp.paste_offer("fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: True) == {
+    result = inp.paste_offer("fixture", {}, "ctrl+v", time.monotonic() + 2, lambda: True)
+    assert result.pop("timings_ms")["total"] >= 0
+    assert result == {
+        "subreason": failure,
         "dispatch": "rejected",
         "reason": failure,
     }
@@ -418,7 +429,12 @@ def test_paste_focus_failure_reaches_structured_result_and_log(monkeypatch, capl
         return await server.call_tool("paste_key", fields)
 
     result = asyncio.run(exercise())
-    assert result.structured_content == {"dispatch": "rejected", "reason": reason}
+    assert result.structured_content.pop("timings_ms")["bind"] >= 0
+    assert result.structured_content == {
+        "dispatch": "rejected",
+        "reason": reason,
+        "subreason": reason,
+    }
     assert reason in caplog.text and "private_fixture" not in caplog.text
     assert 8 < calls[0]["timeout_s"] <= 9
 
@@ -429,7 +445,11 @@ def test_invalid_paste_fence_and_expired_deadline_are_diagnosed(caplog):
     async def exercise():
         invalid = await server.call_tool("paste_key", {})
         assert isinstance(invalid, CallToolResult)
-        assert invalid.structured_content == {"dispatch": "rejected", "reason": "invalid_fence"}
+        assert invalid.structured_content == {
+            "dispatch": "rejected",
+            "reason": "invalid_fence",
+            "subreason": "invalid_fence",
+        }
         info = await server.call_tool("input_fence", {})
         assert isinstance(info, CallToolResult) and info.structured_content
         expired = await server.call_tool(
@@ -444,7 +464,11 @@ def test_invalid_paste_fence_and_expired_deadline_are_diagnosed(caplog):
             },
         )
         assert isinstance(expired, CallToolResult)
-        assert expired.structured_content == {"dispatch": "rejected", "reason": "deadline_expired"}
+        assert expired.structured_content == {
+            "dispatch": "rejected",
+            "reason": "deadline_expired",
+            "subreason": "deadline_expired",
+        }
 
     asyncio.run(exercise())
     assert "invalid_fence" in caplog.text and "deadline_expired" in caplog.text
@@ -504,3 +528,130 @@ def test_invalid_deadlines_fail_before_paste_io(end):
     assert not accessibility._handle_request({"op": "paste_focus", "deadline": end})["ok"]
     with pytest.raises(ValueError):
         geometry.paste_snapshot(end)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "emit",
+        "key_release",
+        "watch",
+        "transfer",
+        "post_focus",
+        "release",
+        "final_focus",
+        "deadline",
+        "expected_missing",
+        "observed_missing",
+        "digest_mismatch",
+        "backend_unknown",
+        None,
+    ],
+)
+def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
+    engine = AutomationEngine()
+    backend = object.__new__(inputs.InputBackend)
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(time, "sleep", lambda seconds: setattr(clock, "now", clock.now + seconds))
+    ctrl, vee = inputs.chord_keycodes("ctrl+v")
+    keys = []
+    reads = []
+    written = False
+
+    def emit(device, code, state):
+        nonlocal written
+        keys.append((code, state))
+        if code == vee:
+            if fault == "emit":
+                raise OSError
+            written = True
+
+    def lift(code, state):
+        keys.append((code, state))
+        if fault == "key_release" and code == vee:
+            raise OSError
+
+    def send(command, end):
+        if fault == "backend_unknown":
+            raise RuntimeError
+        if command.startswith(b"WATCH"):
+            clock.now += 0.025
+            return fault != "watch"
+        return True
+
+    def release(**options):
+        if options.get("require_owned"):
+            clock.now += 0.015
+            return fault != "release"
+        return True
+
+    def worker(op, **kwargs):
+        assert kwargs["retry"] is False
+        if op == "paste_guard":
+            clock.now += 0.030
+            return {"result": True}
+        reads.append(op)
+        clock.now += 0.050
+        reply = {"result": "bound"}
+        if "insert" in kwargs and fault != "expected_missing":
+            reply["text_digest"] = "expected"
+        if kwargs.get("after_paste"):
+            assert written
+            final = len(reads) == 4
+            if fault == ("final_focus" if final else "post_focus"):
+                return {"result": None}
+            if final and fault == "deadline":
+                clock.now = 20.0
+            # A successful first read cannot replace missing final evidence.
+            if not final or fault != "observed_missing":
+                reply["text_digest"] = (
+                    "different" if final and fault == "digest_mismatch" else "expected"
+                )
+        return reply
+
+    events = iter(["READY", None if fault == "transfer" else "TRANSFERRED"])
+    helper = SimpleNamespace(
+        send=send, next_event=lambda _: next(events), owns_selection=lambda _: True, release=release
+    )
+    monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _: helper)
+    backend._client = SimpleNamespace(
+        _live_device=lambda *a, **kw: 1, _emit_key=emit, keyboard_key=lift
+    )
+    monkeypatch.setattr(backend, "check_not_held", lambda *a, **kw: None)
+    monkeypatch.setattr(engine, "_input_prologue", lambda: (backend, []))
+    monkeypatch.setattr(engine, "_session_env", dict)
+    monkeypatch.setattr(engine, "_run_atspi", worker)
+    monkeypatch.setattr(
+        engine,
+        "_run_kwin_query",
+        lambda request: {"ok": True, "result": {"active": "target", "current": "desk"}},
+    )
+    reply = engine._paste_key(
+        dict(text="fixture", keys="ctrl+v", deadline=20.0, window_id="target", workspace="desk")
+    )
+    timings = reply.pop("timings_ms")
+    assert all(type(v) is int and v >= 0 for v in timings.values())
+    assert timings["bind"] == 50
+    assert timings["total"] == round((clock.now - 10) * 1000)
+    if fault == "backend_unknown":
+        assert reply == {"dispatch": "unknown", "subreason": fault}
+        assert not keys
+        return
+    assert keys == [(ctrl, 1), (vee, 1), (vee, 0), (ctrl, 0)]
+    assert timings["pre_ctrl"] == 50 and timings["ctrl_to_v"] == 40
+    assert reply == (
+        {"dispatch": "uncertain", "subreason": fault} if fault else {"dispatch": "confirmed"}
+    )
+    if fault in {
+        None,
+        "observed_missing",
+        "deadline",
+        "expected_missing",
+        "digest_mismatch",
+        "final_focus",
+    }:
+        assert written and len(reads) == 4
+        assert timings["watch_transfer"] == 25 and timings["release"] == 15
+        assert timings["post_focus"] == 50
+        assert timings["final_readback"] == (9770 if fault == "deadline" else 50)

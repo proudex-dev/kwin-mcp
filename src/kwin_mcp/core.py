@@ -35,6 +35,8 @@ from kwin_mcp.input import (
     EIS_DISCONNECTED_WARNING,
     InputBackend,
     MouseButton,
+    PasteCleanupError,
+    PasteDiagnostics,
     check_typeable,
     chord_keycodes,
     finger_offsets,
@@ -2376,7 +2378,11 @@ class AutomationEngine:
             return "window_query_failed"
         return "focus_changed"
 
-    def _paste_key(self, fields: dict[str, Any]) -> dict[str, str]:
+    def _paste_key(self, fields: dict[str, Any]) -> dict[str, Any]:
+        trace = PasteDiagnostics()
+        return trace.finish(self._paste_stages(fields, trace))
+
+    def _paste_stages(self, fields: dict[str, Any], trace: PasteDiagnostics) -> dict[str, Any]:
         chord = fields["keys"]
         deadline = fields["deadline"]
         if not valid_deadline(deadline):
@@ -2398,10 +2404,10 @@ class AutomationEngine:
             )
 
         expected: str | None = None
-        verified = False
+        observed: str | None = None
 
         def focus_ref(ref: str | None, *, after: bool = False) -> str | None:
-            nonlocal reason, expected, verified
+            nonlocal reason, expected, observed
             seconds = deadline - time.monotonic()
             if seconds <= 0:
                 reason = "deadline_expired"
@@ -2429,7 +2435,7 @@ class AutomationEngine:
             digest = reply.get("text_digest")
             if after:
                 # The last check, after release, decides the receipt.
-                verified = isinstance(expected, str) and bool(expected) and digest == expected
+                observed = digest
             else:
                 expected = digest
             # Never propagate free-form worker data to the log or gateway.
@@ -2445,9 +2451,10 @@ class AutomationEngine:
             inp.check_not_held("keyboard_press", keycodes=chord_keycodes(chord))
             if time.monotonic() >= deadline:
                 return {"dispatch": "rejected", "reason": "deadline_expired"}
-            if not window_is_focused():
-                return {"dispatch": "rejected", "reason": reason}
-            ref = focus_ref(fields.get("ref"))
+            with trace.measure("bind"):
+                if not window_is_focused():
+                    return {"dispatch": "rejected", "reason": reason}
+                ref = focus_ref(fields.get("ref"))
             if not ref:
                 return {"dispatch": "rejected", "reason": reason}
             reason = "session_unavailable"
@@ -2480,13 +2487,21 @@ class AutomationEngine:
                 target_unchanged,
                 after_transfer=lambda: target_unchanged(after=True),
                 held_guard=held_guard,
+                diagnostics=trace,
             )
+        except PasteCleanupError:
+            return {"dispatch": "unknown", "subreason": "key_release"}
         except Exception:
-            return {"dispatch": "unknown"}
-        if receipt.get("dispatch") == "confirmed" and not verified:
-            return {"dispatch": "uncertain"}
+            return {"dispatch": "unknown", "subreason": "backend_unknown"}
+        if receipt.get("dispatch") == "confirmed":
+            if not isinstance(expected, str) or not expected:
+                return trace.uncertain("expected_missing")
+            if not isinstance(observed, str) or not observed:
+                return trace.uncertain("observed_missing")
+            if observed != expected:
+                return trace.uncertain("digest_mismatch")
         if receipt.get("reason") == "target_changed":
-            receipt["reason"] = reason
+            receipt["reason"] = receipt["subreason"] = reason
         return receipt
 
     def keyboard_press(self, keys: KeyChord, capture: Capture | None = None) -> KeyboardPressResult:
