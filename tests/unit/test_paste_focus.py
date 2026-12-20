@@ -222,3 +222,30 @@ def test_non_input_cannot_be_a_paste_target(browser, role):
     *_, field = browser
     field.role = role
     assert paste_focus(TARGET) is None
+
+
+@pytest.fixture
+def ordinary(monkeypatch):
+    field = Node("", "entry", states=["focused"])
+    frame = Node("A", "frame", RECT, [field])
+    app = Node("", "application", children=[frame], pid=42)
+    windows = [kwin_window(42, "target", "A", list(RECT), active=True)]
+    install(monkeypatch, [app], windows)
+    return SimpleNamespace(app=app, frame=frame, field=field, windows=windows)
+
+
+def test_unique_mapping_loses_kwin_activation_during_walk(ordinary, monkeypatch):
+    before = ordinary.windows
+    after = [dict(before[0], active=False)]
+    snapshots = iter((before, after))
+    monkeypatch.setattr(accessibility, "_kwin_windows", lambda: (next(snapshots), ""))
+    assert paste_focus(TARGET) is None
+
+
+def test_unique_replacement_cannot_reuse_still_focused_ref(ordinary):
+    ref = paste_focus(TARGET)
+    assert ref
+    # The detached proxy still reports focus. Only the replacement is in the tree.
+    replacement = Node("", "entry", states=["focused"], parent=ordinary.frame)
+    ordinary.frame.children[:] = [replacement]
+    assert paste_focus({**TARGET, "ref": ref}) is None

@@ -808,3 +808,12 @@ def test_each_check_queries_both_candidates_and_walks_to_the_entry(chrome, monke
         ]
         * 4
     )
+
+
+def test_collection_hit_missing_from_walk_refuses(twins, monkeypatch):
+    twins.activate()
+    detached = Node("", "entry", states=["focused"], parent=twins.frame)
+    install_collection(
+        twins, monkeypatch, lambda frame, *_: [detached] if frame is twins.frame else []
+    )
+    assert worker("paste_focus")["reason"] == "focus_unreadable"
