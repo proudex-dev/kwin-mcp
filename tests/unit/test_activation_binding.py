@@ -1122,6 +1122,9 @@ def test_ctrl_guard_is_bound_to_one_full_check(chrome, monkeypatch):
         "peer",
         "foreign",
         "foreign_unparented",
+        "unlinked_accessible",
+        "extra_window",
+        "reparented",
         "wrong_owner",
         "unlinked",
         "active",
@@ -1142,9 +1145,11 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
     # Chrome retains unmapped, showing frames and reports document-local focus.
     chrome.app.children.append(Node("", "frame", (0, 0, 856, 89), parent=chrome.app))
     chrome.activate()
-    field.text = "ab"
+    # The fresh omnibox exposes Text even before it contains any characters.
+    field.text = ""
+    monkeypatch.setattr(field, "get_text_iface", lambda: SimpleNamespace(text=field.text))
     monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
-    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 0, raising=False)
 
     def link(source, kind, target):
         relation = SimpleNamespace(
@@ -1155,7 +1160,13 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
         monkeypatch.setattr(source, "get_relation_set", lambda: [relation], raising=False)
 
     def disturb(_view):
-        field.text = "axb" if case != "mismatch" else "abc"
+        field.text = "x" if case != "mismatch" else "abc"
+        if case == "reparented":
+            toolbar.children[0] = Node("", "combo box", children=[field], parent=toolbar)
+            return
+        if case == "extra_window":
+            chrome.windows.append(kwin_window(42, "extra", "", [0, 0, 320, 240]))
+            return
         if case in {"inline", "wrapper", "other_child", "peer"}:
             field.states.remove("focused")
             if case == "wrapper":
@@ -1178,7 +1189,9 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
         options = Node("", "list box", children=[row])
         top = Node("", "frame", (0, 0, 856, 218), [Node("", children=[options])], parent=chrome.app)
         chrome.app.children.append(top)
-        if case == "controlled":
+        if case == "unlinked_accessible":
+            chrome.windows.pop()
+        elif case == "controlled":
             link(field, "controller-for", options)
         elif case != "unlinked":
             link(options, "popup-for", chrome.peer_field if case == "wrong_owner" else field)
@@ -1224,5 +1237,6 @@ def test_omnibox_after_v(chrome, monkeypatch, case):
                 "focus_changed",
                 "focus_unmapped",
                 "focus_not_reported",
+                "frame_changed",
             }
             assert "final_readback" not in reply["timings_ms"]

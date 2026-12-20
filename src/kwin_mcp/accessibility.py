@@ -237,6 +237,17 @@ class _StaleRefError(Exception):
     """A ref that cannot be resolved; the message is the caller-facing text."""
 
 
+@dataclass(frozen=True)
+class _PasteBaseline:
+    """Identities from the last guard, without captions, text or coordinates."""
+
+    node: Any
+    ancestors: list[Any]
+    tops: list[Any]
+    windows: set[tuple[int, str]]
+    popups: set[tuple[int, str]]
+
+
 class _RefTable:
     """LRU map from ``e<generation>.<n>`` refs to the elements they name.
 
@@ -250,7 +261,7 @@ class _RefTable:
         self.capacity = capacity
         self._entries: OrderedDict[str, _RefEntry] = OrderedDict()
         self._counter = 0
-        self.popup_baseline: tuple[Any, set[tuple[int, str]]] | None = None
+        self.paste_baseline: _PasteBaseline | None = None
         self.paste_guard: tuple[str, str, Callable[[float, str], bool]] | None = None
 
     def __len__(self) -> int:
@@ -1921,8 +1932,10 @@ def _check_paste_toplevels(
     # Only the post-transfer checks can recognize a new completion popup.
     field_node = limits.post_paste_field
     if field_node is not None:
-        baseline = _REFS.popup_baseline
-        known = baseline[1] if baseline is not None and baseline[0] == field_node else set()
+        baseline = _REFS.paste_baseline
+        if baseline is None or baseline.node != field_node:
+            raise ActivationRefusedError("focus_changed")
+        known = baseline.popups
         for w in windows:
             if (
                 w["pid"] not in pids
@@ -2035,6 +2048,21 @@ def _check_paste_toplevels(
                 raise ActivationRefusedError("activation_conflict")
         elif window is None or window["transientFor"] not in background:
             raise ActivationRefusedError("activation_conflict")
+    if field_node is not None:
+        # A change between V and the first snapshot is invisible to the
+        # ordinary before/after stability check within each individual scan.
+        baseline = _REFS.paste_baseline
+        assert baseline is not None
+        expected = baseline.windows
+        if dropdown is not None:
+            expected = expected | {(dropdown["pid"], dropdown["id"])}
+        if {(w["pid"], w["id"]) for w in live} != expected:
+            raise ActivationRefusedError("frame_changed")
+        if children != baseline.tops and (
+            completion_top is None
+            or [top for top in children if top != completion_top] != baseline.tops
+        ):
+            raise ActivationRefusedError("popup_unlinked")
     if dropdown is not None or completion_top is not None:
         limits.post_detail = "target_popup_tolerated"
     return dropdown, completion_top
@@ -2154,6 +2182,18 @@ def _bind_paste_focus(
             if verify_frame is not None and not verify_frame(current):
                 return False
             ancestors.reverse()
+            if held:
+                _REFS.paste_baseline = _PasteBaseline(
+                    field_node,
+                    ancestors,
+                    children,
+                    {(w["pid"], w["id"]) for w in after if w["pid"] in pids and not w["deleted"]},
+                    {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
+                )
+            elif budget.post_paste_field is not None:
+                prior = _REFS.paste_baseline
+                if prior is None or ancestors != prior.ancestors:
+                    return False
             states = _fresh_states(field_node) if qt else []
             _check_native_ancestors(ancestors[1:], field_node, states, qt, budget.deadline)
             role = field_node.get_role_name()
@@ -2195,15 +2235,10 @@ def _bind_paste_focus(
                 return False
             if {_window_key(w) for w in after if w["pid"] in pids} != baseline:
                 return False
-            if not verify(after, _WalkLimits(deadline=deadline), held=True):
-                return False
-            # Keep only identities, so a pre-existing background popup is not
-            # mistaken for a new surface in either post-transfer snapshot.
-            _REFS.popup_baseline = (
-                field_node,
-                {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
-            )
-            return True
+            valid = verify(after, _WalkLimits(deadline=deadline), held=True)
+            if not valid:
+                _REFS.paste_baseline = None
+            return valid
 
         limits.paste_guard = guard
 
@@ -2770,6 +2805,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     op = request.get("op", "")
     # Only the immediate next worker request can use a completed pre-Ctrl scan.
     pending, _REFS.paste_guard = _REFS.paste_guard, None
+    if op != "paste_focus" or not request.get("after_paste"):
+        _REFS.paste_baseline = None
     if op == "paste_guard":
         try:
             valid = (
