@@ -1,6 +1,7 @@
 """Deadlines across the gateway, worker and input device."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -147,7 +148,7 @@ def test_internal_deadline_consumers_reject_invalid_values_before_io(monkeypatch
     assert not engine._prepare_activation("target", end)
     engine._confirm_activation("target", {"transitioned": True, "activated_at": 1}, end)
     with pytest.raises(TimeoutError):
-        engine._atspi_read(SimpleNamespace(), end, None)
+        engine._atspi_read(Mock(), end, None)
     with pytest.raises(ValueError, match="deadline"):
         accessibility._WalkLimits(deadline=end)
     with pytest.raises(clipboard._AbortError, match="deadline"):

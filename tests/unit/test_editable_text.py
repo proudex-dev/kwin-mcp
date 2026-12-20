@@ -615,9 +615,8 @@ def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
         send=send, next_event=lambda _: next(events), owns_selection=lambda _: True, release=release
     )
     monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _: helper)
-    backend._client = SimpleNamespace(
-        _live_device=lambda *a, **kw: 1, _emit_key=emit, keyboard_key=lift
-    )
+    client = SimpleNamespace(_live_device=lambda *a, **kw: 1, _emit_key=emit, keyboard_key=lift)
+    monkeypatch.setattr(backend, "_client", client, raising=False)
     monkeypatch.setattr(backend, "check_not_held", lambda *a, **kw: None)
     monkeypatch.setattr(engine, "_input_prologue", lambda: (backend, []))
     monkeypatch.setattr(engine, "_session_env", dict)
