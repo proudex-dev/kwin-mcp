@@ -138,6 +138,7 @@ _WINDOWS_CHANGED_SETTLE_S = 1.0
 REF_TABLE_CAPACITY = 4096
 # Bound additional peer state reads independently of page size.
 _MAX_PASTE_PEERS = 8
+_MAX_POST_FOCUS = 16
 
 _REF_PATTERN = re.compile(r"e(\d+)\.(\d+)")
 
@@ -1591,7 +1592,7 @@ def _focused_descendants(
             ):
                 limits.idle_editors.append(node)
             if "focused" in states:
-                if limits.post_paste_field is not None and len(limits.post_focus) < 16:
+                if limits.post_paste_field is not None and len(limits.post_focus) < _MAX_POST_FOCUS:
                     # Keep the root and first eight levels even for very deep trees.
                     chain = path[:] if depth <= 256 else path[:9] + path[-247:]
                     limits.post_focus.append((frame, node, states, chain))
@@ -2070,16 +2071,38 @@ def _check_paste_toplevels(
         if top == frame and role in {"dialog", "file chooser", "alert"}:
             continue
         if top != frame and owner is None and window is None and reason != "ambiguous":
-            # Even Chromium document focus vetoes this exception. Showing
-            # alone is unreliable for retained omnibox and toolkit popups.
-            if "focused" in states or (
-                not held and _focused_descendants(top, limits, chromium=False)
+            if "focused" in states:
+                raise ActivationRefusedError("activation_conflict")
+            unclaimed = rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window"
+            # Only a retained, windowless omnibox surface can have local
+            # document focus here. The full walk must also rule out editors.
+            # A full post_focus sample cannot tell us whether this walk
+            # ignored local focus. Fall back to the strict walk in that case.
+            before = len(limits.post_focus)
+            omnibox = (
+                not held
+                and field_node is not None
+                and role == "frame"
+                and rect is not None
+                and unclaimed
+                and before < _MAX_POST_FOCUS
+                and top in baseline.tops
+                and (app := frame.get_parent()) is not None
+                and top.get_parent() == app
+                and _chromium(app)
+                and _browser_field(field_node)
+                and field_node.get_role_name() == "entry"
+                and {"editable", "focused", "supports-autocompletion"}.issubset(
+                    _fresh_states(field_node)
+                )
+            )
+            if not held and (
+                _focused_descendants(top, limits, chromium=omnibox)
+                or (omnibox and len(limits.post_focus) > before and top in limits.editable_tops)
             ):
                 raise ActivationRefusedError("activation_conflict")
             # The held check inherits every editable veto from the full scans.
-            if top not in limits.editable_tops and (
-                rect is None or _match_toplevel(pids, "", rect, live)[1] == "no-kwin-window"
-            ):
+            if top not in limits.editable_tops and unclaimed:
                 limits.removable.append(top)
             continue
         if top == frame:
