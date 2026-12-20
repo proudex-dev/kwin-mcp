@@ -781,6 +781,8 @@ def _snapshot(payload: object) -> tuple[dict[str, object], list[KWinWindow]]:
 
 def paste_snapshot(deadline: float) -> tuple[object, object, list[KWinWindow]]:
     """Preserve even deleted records for the worker's before/after comparison."""
+    if type(deadline) not in (int, float):
+        raise ValueError("Invalid paste deadline")
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError

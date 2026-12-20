@@ -2340,6 +2340,8 @@ class AutomationEngine:
 
     def _paste_guard(self, window_id: str, workspace: str, ref: str, end: float) -> bool:
         """Use only the worker that completed the full pre-Ctrl scan."""
+        if type(end) not in (int, float):
+            return False
         remaining = end - time.monotonic()
         if remaining <= 0:
             return False

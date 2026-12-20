@@ -869,6 +869,8 @@ class EISClient:
         device was removed (or paused) and nothing usable arrived within
         _DEVICE_REPLACEMENT_TIMEOUT of that event.
         """
+        if deadline is not None and type(deadline) not in (int, float):
+            raise ValueError("Invalid device deadline")
         self._drain_events(0.0)
         while True:
             if self._disconnected:
@@ -1856,6 +1858,8 @@ class InputBackend:
         held_guard: Callable[[float], bool] | None = None,
     ) -> dict[str, str]:
         """Reject before the paste key if its guards or budget no longer hold."""
+        if type(deadline) not in (int, float):
+            return {"dispatch": "rejected", "reason": "invalid_paste_request"}
         *modifiers, keycode = chord_keycodes(key)
         pressed: list[int] = []
         dispatched = False
@@ -1928,6 +1932,8 @@ class InputBackend:
         held_guard: Callable[[float], bool] | None = None,
     ) -> dict[str, str]:
         """Own the offer, check it at dispatch, and never confirm a cancelled source."""
+        if type(deadline) not in (int, float):
+            return {"dispatch": "rejected", "reason": "invalid_paste_request"}
         try:
             payload = text.encode()
         except UnicodeError:

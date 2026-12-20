@@ -102,3 +102,36 @@ def test_worker_reads_one_complete_snapshot_with_remaining_budget(monkeypatch, d
     assert (current, active) == ("d", "w")
     assert [w["id"] for w in windows] == ["w", "x"]
     assert calls == [0.125]
+
+
+def test_invalid_deadline_cannot_start_a_guard(monkeypatch):
+    monkeypatch.setattr(core.time, "monotonic", lambda: 0.5)
+    engine = core.AutomationEngine()
+    monkeypatch.setattr(engine, "_run_atspi", lambda *a, **kw: pytest.fail("worker request"))
+    assert not engine._paste_guard("target", "desk", "ref", True)
+
+
+def test_invalid_deadline_cannot_load_a_script(monkeypatch):
+    monkeypatch.setattr(core.time, "monotonic", lambda: 0.5)
+    monkeypatch.setattr(geometry, "run_kwin_script", lambda *_: pytest.fail("script"))
+    with pytest.raises(ValueError, match="deadline"):
+        geometry.paste_snapshot(True)
+
+
+@pytest.mark.parametrize("stage", ["offer", "chord", "device"])
+def test_boolean_deadline_cannot_touch_input(monkeypatch, stage):
+    monkeypatch.setattr(inputs.time, "monotonic", lambda: 0.5)
+    monkeypatch.setattr(inputs, "_ClipboardHelper", lambda _: pytest.fail("helper"))
+    client = object.__new__(inputs.EISClient)
+    monkeypatch.setattr(client, "_drain_events", lambda _: pytest.fail("device"))
+    backend = object.__new__(inputs.InputBackend)
+    monkeypatch.setattr(backend, "_client", client, raising=False)
+    if stage == "device":
+        with pytest.raises(ValueError, match="deadline"):
+            client._live_device("keyboard", deadline=True)
+        return
+    if stage == "offer":
+        reply = backend.paste_offer("x", {}, "ctrl+v", True, lambda: True)
+    else:
+        reply = backend.guarded_paste_key("ctrl+v", True, lambda: True)
+    assert reply["dispatch"] == "rejected"
