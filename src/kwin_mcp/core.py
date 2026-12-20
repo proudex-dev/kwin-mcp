@@ -29,7 +29,7 @@ from xml.etree import ElementTree
 
 from kwin_mcp import progress
 from kwin_mcp.editable_text import FOCUS_REASONS, PASTE_WALK_S
-from kwin_mcp.geometry import select_one, select_windows, window_from_kwin
+from kwin_mcp.geometry import script_owner, select_one, select_windows, window_from_kwin
 from kwin_mcp.input import (
     EIS_DISCONNECTED_WARNING,
     InputBackend,
@@ -532,6 +532,7 @@ class AutomationEngine:
         self._session_warnings: list[str] = []
         self._eis_lost: bool = False
         self._atspi_proc: subprocess.Popen[bytes] | None = None
+        self._script_watcher: threading.Thread | None = None
         self._atspi_bus: str = ""
         self._atspi_buffer: bytes = b""
         self._late_atspi_reply: subprocess.Popen[bytes] | None = None
@@ -647,22 +648,28 @@ class AutomationEngine:
             proc = None
         if proc is None:
             generation = self._atspi_generation + 1
-            proc = process_registry.spawn(
-                [
-                    sys.executable,
-                    "-m",
-                    "kwin_mcp.accessibility_worker",
-                    "--serve",
-                    "--generation",
-                    str(generation),
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
+            with script_owner(env) as owner:
+                proc = process_registry.spawn(
+                    [
+                        sys.executable,
+                        "-m",
+                        "kwin_mcp.accessibility_worker",
+                        "--serve",
+                        "--generation",
+                        str(generation),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    env=env,
+                    start_new_session=True,
+                )
+                self._atspi_proc = proc
+                try:
+                    self._script_watcher = owner.watch(proc.pid)
+                except BaseException:
+                    self._teardown_atspi_worker()
+                    raise
             self._atspi_generation = generation
-            self._atspi_proc = proc
             self._atspi_bus = bus
             self._atspi_a11y = a11y
             self._atspi_buffer = b""
@@ -851,6 +858,9 @@ class AutomationEngine:
             process_registry.reap(proc)
         if proc.stdout is not None:
             proc.stdout.close()
+        if self._script_watcher is not None:
+            self._script_watcher.join(timeout=1.2)
+            self._script_watcher = None
 
     def _check_ref(self, ref: str) -> None:
         """Reject a malformed ref, or one minted by another worker generation."""
@@ -1025,14 +1035,16 @@ class AutomationEngine:
             if timeout <= 0:
                 return {"ok": False, "error": "Window guard expired"}
         try:
-            result = subprocess.run(
-                [sys.executable, "-m", "kwin_mcp.geometry"],
-                input=json.dumps(request),
-                env=self._session_env(),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            env = self._session_env()
+            with script_owner(env):
+                result = subprocess.run(
+                    [sys.executable, "-m", "kwin_mcp.geometry"],
+                    input=json.dumps(request),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"KWin query timed out after {timeout:g}s"}
         if result.returncode != 0:

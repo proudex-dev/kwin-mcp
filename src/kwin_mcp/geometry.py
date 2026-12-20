@@ -34,14 +34,16 @@ import contextlib
 import json
 import os
 import re
+import select
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterator, Mapping
 
     from kwin_mcp.models import Rect, Window, WindowKind, WindowSelector
 
@@ -528,6 +530,80 @@ def _parse_windows(payload: str) -> list[KWinWindow]:
     return windows
 
 
+_SCRIPT_ROOT = "KWIN_MCP_SCRIPT_ROOT"
+
+
+def _unload_orphan(address: str, path: Path) -> None:
+    """Use a private connection, without a GLib loop or a new process."""
+    import dbus.bus
+
+    bus = dbus.bus.BusConnection(address or dbus.bus.BUS_SESSION)
+    try:
+        bus.call_blocking(
+            "org.kde.KWin",
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            "unloadScript",
+            "s",
+            (str(path),),
+            timeout=1.0,
+        )
+    finally:
+        bus.close()
+
+
+class _ScriptOwner:
+    """Backstop for a child killed between loadScript and unloadScript."""
+
+    def __init__(self, env: dict[str, str]) -> None:
+        self.root = tempfile.TemporaryDirectory(prefix="kwin-mcp-scripts-")
+        env[_SCRIPT_ROOT] = self.root.name
+        self.address = env.get("DBUS_SESSION_BUS_ADDRESS", "")
+        self.watching = False
+
+    def cleanup(self) -> None:
+        try:
+            for path in Path(self.root.name).glob("kwin-mcp-script-*/script.js"):
+                with contextlib.suppress(Exception):
+                    _unload_orphan(self.address, path)
+        finally:
+            self.root.cleanup()
+
+    def watch(self, pid: int) -> threading.Thread:
+        # The process registry alone owns wait/reap. A pidfd also catches
+        # unexpected death when there is never another request or teardown.
+        fd = os.pidfd_open(pid)
+
+        def on_exit() -> None:
+            try:
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                poller.poll()
+            finally:
+                os.close(fd)
+                self.cleanup()
+
+        watcher = threading.Thread(target=on_exit, name="kwin-script-cleanup", daemon=True)
+        try:
+            watcher.start()
+        except BaseException:
+            os.close(fd)
+            raise
+        self.watching = True
+        return watcher
+
+
+@contextlib.contextmanager
+def script_owner(env: dict[str, str]) -> Iterator[_ScriptOwner]:
+    """Own one child's private script root until run() returns or its pidfd fires."""
+    owner = _ScriptOwner(env)
+    try:
+        yield owner
+    finally:
+        if not owner.watching:
+            owner.cleanup()
+
+
 def run_kwin_script(
     js_source: str, timeout: float = 5.0, *, received_at: list[float] | None = None
 ) -> str:
@@ -545,6 +621,14 @@ def run_kwin_script(
     import dbus.service
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
+
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("KWin script deadline expired")
+        return seconds
 
     DBusGMainLoop(set_as_default=True)
     address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
@@ -567,24 +651,40 @@ def run_kwin_script(
 
     sink = _Sink(bus, SINK_PATH)
 
-    script_path = Path(tempfile.mkdtemp(prefix="kwin-mcp-script-")) / "script.js"
-    script_path.write_text(js_source.replace("{sink}", sink_name).replace("{path}", SINK_PATH))
-    scripting = dbus.Interface(
-        bus.get_object("org.kde.KWin", "/Scripting"), "org.kde.kwin.Scripting"
-    )
-    try:
-        scripting.loadScript(str(script_path))
-        scripting.start()
+    with contextlib.ExitStack() as stack:
+        stack.callback(sink.remove_from_connection)
+        directory = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="kwin-mcp-script-", dir=os.environ.get(_SCRIPT_ROOT))
+        )
+        script_path = Path(directory) / "script.js"
+        script_path.write_text(js_source.replace("{sink}", sink_name).replace("{path}", SINK_PATH))
+        scripting = dbus.Interface(
+            bus.get_object("org.kde.KWin", "/Scripting", introspect=False), "org.kde.kwin.Scripting"
+        )
+
+        def unload() -> None:
+            # Even a timed-out load may have reached KWin. Allow cleanup after
+            # expiry, independently of the gateway's hard IPC cutoff.
+            try:
+                scripting.unloadScript(
+                    str(script_path), timeout=max(0.05, deadline - time.monotonic())
+                )
+            except Exception:
+                _unload_orphan(address, script_path)
+                raise
+
+        stack.callback(unload)
+        scripting.loadScript(str(script_path), timeout=remaining())
+        scripting.start(timeout=remaining())
 
         context = GLib.MainContext.default()
-        deadline = time.monotonic() + timeout
         if received_at is None:
             while not received and time.monotonic() < deadline:
-                context.iteration(False) or time.sleep(0.005)
+                context.iteration(False) or time.sleep(min(0.005, remaining()))
         else:
             # Do not sleep through the activation reply while the independent
             # AT-SPI worker is already receiving events.
-            timer = GLib.timeout_source_new(max(1, int(timeout * 1000)))
+            timer = GLib.timeout_source_new(max(1, int(remaining() * 1000)))
             timer.set_callback(lambda *_: False)
             timer.attach(context)
             try:
@@ -592,14 +692,7 @@ def run_kwin_script(
                     context.iteration(True)
             finally:
                 timer.destroy()
-    finally:
-        with contextlib.suppress(dbus.DBusException):
-            scripting.unloadScript(str(script_path))
-        script_path.unlink(missing_ok=True)
-        script_path.parent.rmdir()
-        sink.remove_from_connection()
-        del bus_name
-
+    del bus_name
     if not received:
         msg = f"KWin did not answer the script within {timeout:.0f}s"
         raise RuntimeError(msg)
