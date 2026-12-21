@@ -823,3 +823,17 @@ uv run ty check src/
 ## License
 
 [MIT](LICENSE)
+
+### Owned KWin scripts for local integrations
+
+Trusted Python callers in the session environment can use
+`kwin_mcp.scripts.run_script(source, timeout=seconds)` for a one-shot stack query
+or a guarded desktop switch. This is a local Python API only. Pass trusted
+JavaScript that calls `callDBus("{sink}", "{path}", "{sink}", "Report", payload)`
+once. The return value is the payload string. Keep mutation preconditions and
+deadlines in the script. Never retry a mutation on failure.
+
+The caller owns a private script directory for one worker. The worker unloads
+the script on exit from the query. After worker failure or timeout the caller
+reaps the worker and attempts to unload any leftover script before removing
+the directory. Allow extra time for cleanup outside the worker timeout.
