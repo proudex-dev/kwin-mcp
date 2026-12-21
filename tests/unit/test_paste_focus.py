@@ -636,15 +636,24 @@ def test_single_worker_snapshot_under_ctrl(ordinary, monkeypatch, deadline):
 
 
 @pytest.mark.parametrize(
-    "failure", ["deadline_expired", "window_query_failed", "window_not_focused", "focus_changed"]
+    "failure,reason",
+    [
+        ("late", "deadline_expired"),
+        ("timeout", "deadline_expired"),
+        ("window_query_failed", "window_query_failed"),
+        ("window_not_focused", "window_not_focused"),
+        ("focus_changed", "focus_changed"),
+    ],
 )
-def test_ctrl_snapshot_refusal_is_specific(ordinary, monkeypatch, failure):
+def test_ctrl_snapshot_refusal_is_specific(ordinary, monkeypatch, failure, reason):
     clock = SimpleNamespace(now=10.0)
     monkeypatch.setattr(accessibility.time, "monotonic", lambda: clock.now)
 
     def snapshot(end):
-        if failure == "deadline_expired":
+        if failure == "late":
             clock.now = end
+        if failure == "timeout":
+            raise TimeoutError("private")
         if failure == "window_query_failed":
             raise RuntimeError("private")
         if failure == "focus_changed":
@@ -652,6 +661,6 @@ def test_ctrl_snapshot_refusal_is_specific(ordinary, monkeypatch, failure):
         return "desk", "other" if failure == "window_not_focused" else "target", ordinary.windows
 
     reply, keys = run_paste(ordinary, monkeypatch, "ctrl", lambda _: None, snapshot=snapshot)
-    assert reply["dispatch"] == "rejected" and reply["reason"] == failure
+    assert reply["dispatch"] == "rejected" and reply["reason"] == reason
     ctrl, _ = inputs.chord_keycodes("ctrl+v")
     assert keys == [(ctrl, 1), (ctrl, 0)]

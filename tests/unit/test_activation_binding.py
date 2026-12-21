@@ -1095,8 +1095,13 @@ def test_late_ctrl_guard_cannot_answer_next_request(monkeypatch):
         )
         end = ax.time.monotonic() + 0.02
         result = engine._run_atspi("paste_guard", retry=False, timeout_s=0.02, deadline=end)
-        assert not result["result"]
-        assert proc.stdin.getvalue()
+        assert result == {"ok": True, "result": False, "reason": "deadline_expired"}
+        sent = proc.stdin.getvalue()
+        assert sent
+        assert (
+            engine._paste_guard_failure("target", "desk", "ref", end + 1) == "window_query_failed"
+        )
+        assert proc.stdin.getvalue() == sent
         replies.write(b'{"ok":true,"result":true}\n{"ok":true,"result":"resolved"}\n')
         monkeypatch.setattr(engine, "_ensure_atspi_worker", lambda *_: proc)
         assert engine._run_atspi("resolve", retry=False, timeout_s=0.2)["result"] == "resolved"
@@ -1454,3 +1459,21 @@ def test_page_announcement(chrome, monkeypatch, change, case):
     if case in {"alert", "live"}:
         assert len(keys) == 4
         assert reply["post_focus_detail"] == "popup_unlinked"
+
+
+@pytest.mark.parametrize(
+    "detail,reason",
+    [
+        ("deadline_expired", "deadline_expired"),
+        ("window_query_failed", "window_query_failed"),
+        ("window_not_focused", "window_not_focused"),
+        ("private fixture", None),
+    ],
+)
+def test_worker_guard_reason_allowlist(monkeypatch, detail, reason):
+    def refuse(*_):
+        raise ax.ActivationRefusedError(detail)
+
+    monkeypatch.setattr(ax._REFS, "paste_guard", ("target", "ref", refuse))
+    reply = worker("paste_guard", window_id="target", ref="ref", deadline=12.0, workspace="desk")
+    assert reply == {"ok": True, "result": False, **({"reason": reason} if reason else {})}
