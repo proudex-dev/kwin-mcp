@@ -162,7 +162,8 @@ def test_internal_deadline_consumers_reject_invalid_values_before_io(monkeypatch
 def test_busy_atspi_paste_guard_is_distinct_from_changed_focus(monkeypatch):
     engine = core.AutomationEngine()
     monkeypatch.setattr(core.time, "monotonic", lambda: 1.0)
-    monkeypatch.setattr(engine, "_atspi_exchange", Mock(side_effect=AssertionError("worker I/O")))
+    exchange = Mock(side_effect=AssertionError("worker I/O"))
+    monkeypatch.setattr(engine, "_atspi_exchange", exchange)
     with engine._atspi_lock:
         assert engine._paste_guard_failure("target", "desk", "ref", 2.0) == "atspi_busy"
-    engine._atspi_exchange.assert_not_called()
+    exchange.assert_not_called()
