@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from kwin_mcp import geometry
@@ -59,3 +61,9 @@ if __name__ == "__main__":
     except Exception:
         # Validation errors can contain private window fields.
         sys.exit(1)
+    finally:
+        if sys.argv[1:] == ["--remove-script-root"]:
+            # Scripts and session scratch are already cleaned up. Remove the
+            # empty root even if the supervisor's pidfd watcher is gone.
+            with suppress(KeyError, OSError):
+                os.rmdir(os.environ[geometry._SCRIPT_ROOT])

@@ -1,8 +1,13 @@
 """The persistent observer shares neither an engine nor script paths with tools."""
 
+import fcntl
 import io
 import json
+import os
+import select
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -99,3 +104,95 @@ def test_observer_contract(monkeypatch: pytest.MonkeyPatch, fault: str | None) -
             assert window["id"] == reply["active_window_id"]
             assert window["app_id"] == "x11-app"
     assert detached == [True]
+
+
+def test_observer_keeps_drain_lock_and_cleans_root_after_supervisor_loss(tmp_path) -> None:
+    fake_observer = r"""
+import os
+import runpy
+import select
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from kwin_mcp import core, geometry
+
+root = Path(os.environ["KWIN_MCP_SCRIPT_ROOT"])
+
+def connect(self, *, observe):
+    assert observe
+    self._session = SimpleNamespace(is_running=True)
+
+def snapshot():
+    script = root / "script.js"
+    script.touch()
+    try:
+        print(root, flush=True)
+        assert select.select([sys.stdin], [], [], 5)[0]
+        assert sys.stdin.readline() == ""
+    finally:
+        script.unlink()
+        (root.parent / "unloaded").touch()
+    raise EOFError
+
+core.AutomationEngine.session_connect = connect
+core.AutomationEngine.session_stop = lambda self: None
+geometry.window_snapshot = snapshot
+runpy.run_module("kwin_mcp._window_observer", run_name="__main__")
+"""
+    supervisor = f"""
+import os
+import sys
+import threading
+from kwin_mcp import window_reader
+
+def exit_on_pipe_close():
+    os.read(int(sys.argv[1]), 1)
+    os._exit(23)
+
+threading.Thread(target=exit_on_pipe_close, daemon=True).start()
+window_reader._COMMAND = [sys.executable, "-I", "-c", {fake_observer!r}]
+sys.exit(window_reader.serve())
+"""
+    lock = tmp_path / "readers.lock"
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as control_read, os.fdopen(write_fd, "w") as control_write:
+        with lock.open("a") as shared:
+            fcntl.flock(shared, fcntl.LOCK_SH)
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", supervisor, str(control_read.fileno())],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                pass_fds=(shared.fileno(), control_read.fileno()),
+                env={
+                    "TMPDIR": str(tmp_path),
+                    "KWIN_MCP_READER_DRAIN_FD": str(shared.fileno()),
+                },
+            )
+        with proc:
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write("read\n")
+                proc.stdin.flush()
+                assert select.select([proc.stdout], [], [], 5)[0]
+                line = proc.stdout.readline()
+                assert line
+                root = Path(line.strip())
+                assert root.parent == tmp_path
+                control_write.close()
+                assert proc.wait(timeout=5) == 23
+                with lock.open("a") as exclusive:
+                    try:
+                        fcntl.flock(exclusive, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        held_after_supervisor_exit = True
+                    else:
+                        held_after_supervisor_exit = False
+            finally:
+                control_write.close()
+                proc.stdin.close()
+            assert select.select([proc.stdout], [], [], 5)[0]
+            assert proc.stdout.readline() == ""
+
+    assert (tmp_path / "unloaded").exists()
+    assert (held_after_supervisor_exit, root.exists()) == (True, False)

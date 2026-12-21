@@ -15,4 +15,7 @@ and per-call D-Bus reply names are independent of the MCP tool thread.
 Each request runs one read-only script for all fields. Other clients can change
 state between reads. A snapshot cannot authorize input. The tool thread still
 checks the target at dispatch. The parent watches the worker by pidfd and
-finishes orphan cleanup before exiting, including on worker failure.
+finishes orphan cleanup before exiting, including on worker failure. On
+detach the worker removes its empty script root even if the parent has exited.
+Callers that use a drain lock can pass its inherited shared-lock descriptor
+as `KWIN_MCP_READER_DRAIN_FD`. Both processes keep it open through cleanup.
