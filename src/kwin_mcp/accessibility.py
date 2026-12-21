@@ -2033,7 +2033,7 @@ def _check_paste_toplevels(
             else (None, "", None)
         )
         if observations is not None and len(observations) < 256:
-            observations.append((top, role, states, window is not None))
+            observations.append((role, states, window is not None))
         wrapped = (
             field_node is not None
             and top != frame
@@ -2288,9 +2288,7 @@ def _bind_paste_focus(
                 return False
             ancestors.reverse()
             if observations is not None:
-                top_state[:] = post_snapshot.top_baseline(
-                    observations, ancestors, budget.app_top_count, budget.deadline
-                )
+                top_state[:] = post_snapshot.top_baseline(observations, budget.app_top_count)
             if held:
                 _REFS.paste_baseline = _PasteBaseline(
                     field_node,
@@ -3007,6 +3005,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 )
             )
         ):
+            if ref is None and diagnostics.scan is not None:
+                diagnostics.scan.post_detail = diagnostics.reason
             result["post_structure"] = post_snapshot.capture(request, diagnostics.scan)
         elif request.get("retain_scan") and diagnostics.scan is not None and ref is not None:
             _REFS.paste_scan = (request["window_id"], ref, diagnostics.scan)

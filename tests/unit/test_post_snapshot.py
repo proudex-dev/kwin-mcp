@@ -21,6 +21,7 @@ def relate(source, kind, target):
             get_target=lambda _: target,
         )
     ]
+    return source.get_relation_set
 
 
 @pytest.mark.parametrize("failure", ["popup", "digest", "final", "lost_window", "oversize"])
@@ -187,7 +188,8 @@ def test_success_control_and_wide_focus_path(chrome, monkeypatch, mode):  # noqa
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_vanished_top(chrome, monkeypatch, tracked):  # noqa: F811
+@pytest.mark.parametrize("stale", [False, True])
+def test_vanished_top(chrome, monkeypatch, tracked, stale):  # noqa: F811
     from kwin_mcp import paste_structure
 
     field = chrome.field
@@ -207,7 +209,7 @@ def test_vanished_top(chrome, monkeypatch, tracked):  # noqa: F811
         states=["showing", HOSTILE],
         parent=chrome.app,
     )
-    relate(top, "node-child-of", document)
+    relations = relate(top, "node-child-of", document)
     extras = []
     monkeypatch.setattr(ax._POPUPS, "extra", lambda *_: extras)
     source = extras if tracked else children
@@ -217,24 +219,29 @@ def test_vanished_top(chrome, monkeypatch, tracked):  # noqa: F811
     monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
 
     phases = []
-    sample = ax.post_snapshot.top_baseline
 
-    def observe(*args):
-        phases.append("sample")
-        return sample(*args)
+    def observe():
+        phases.append("relation")
+        return relations()
 
-    monkeypatch.setattr(ax.post_snapshot, "top_baseline", observe)
+    monkeypatch.setattr(top, "get_relation_set", observe)
 
     def disturb(_view):
         field.text = "axb"
         source.pop()
-        top.children.clear()
+        if stale:
+
+            def unavailable():
+                raise RuntimeError(HOSTILE)
+
+            monkeypatch.setattr(top, "get_child_count", unavailable)
         top.role = "dialog"
 
     reply, keys = run_paste(
         chrome, monkeypatch, "v", disturb, on_press=lambda: phases.append("key")
     )
-    assert phases == ["sample", "key", "key"]
+    # Main reads four relations before Ctrl and one while held. Only the last is diagnostic.
+    assert phases == ["relation"] * 4 + ["key", "relation", "key", "relation"]
     assert len(keys) == 4 and reply["dispatch"] == "uncertain"
     assert reply["post_focus_detail"] == "popup_unlinked"
     data = reply["post_structure"]
@@ -248,8 +255,10 @@ def test_vanished_top(chrome, monkeypatch, tracked):  # noqa: F811
             source="tracker" if tracked else "app",
             matched=False,
             target_document=True,
-            child_kinds=dict(button=1, other=1, text=0, list=0, document=0),
-            truncated=False,
+            child_kinds=dict(
+                button=int(not stale), other=int(not stale), text=0, list=0, document=0
+            ),
+            truncated=stale,
         )
     ]
     for key, value in (
@@ -270,10 +279,12 @@ def test_bounded_baseline_keeps_only_structural_facts():
     from kwin_mcp import post_snapshot
 
     top = Node(HOSTILE, "frame", children=[Node(HOSTILE, "label") for _ in range(33)])
-    observations = [(top, "frame", ["active", HOSTILE], True)]
-    (item,) = post_snapshot.top_baseline(observations, [], 1, time.monotonic() + 1)
+    observations = [("frame", ["active", HOSTILE], True)]
+    (item,) = post_snapshot.top_baseline(observations, 1)
+    post_snapshot.sample_vanished([item], [top], [], time.monotonic() + 1)
     assert item["truncated"] and item["child_kinds"]["text"] == 32
     assert item["matched"] and not item["target_document"]
     assert item["states"] == ["active"] and "private-marker" not in json.dumps(item)
-    (expired,) = post_snapshot.top_baseline(observations, [], 1, 0)
+    (expired,) = post_snapshot.top_baseline(observations, 1)
+    post_snapshot.sample_vanished([expired], [top], [], 0)
     assert expired["truncated"] and expired["child_kinds"]["text"] == 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import deque
+from copy import deepcopy
 from itertools import islice
 from typing import Any
 
@@ -53,18 +54,10 @@ _CHILD_KIND = {
 }
 
 
-def top_baseline(
-    observations: list, ancestors: list, app_count: int, deadline: float
-) -> list[dict]:
-    """Sample direct children and document links only in the full pre-Ctrl scan."""
-    end = min(deadline - 0.05, time.monotonic() + 0.1)
-
-    def check() -> None:
-        if time.monotonic() >= end:
-            raise TimeoutError
-
+def top_baseline(observations: list, app_count: int) -> list[dict]:
+    """Use only values already read by the guard. Even one extra call can delay V."""
     result: list[dict[str, Any]] = []
-    for i, (_, role, states, matched) in enumerate(observations):
+    for i, (role, states, matched) in enumerate(observations):
         result.append(
             dict(
                 ordinal=i,
@@ -77,6 +70,17 @@ def top_baseline(
                 truncated=True,
             )
         )
+    return result
+
+
+def sample_vanished(items: list[dict], tops: list, ancestors: list, deadline: float) -> None:
+    """After refusal, supplement cached facts only where proxies still respond."""
+    end = min(deadline, time.monotonic() + 0.1)
+
+    def check() -> None:
+        if time.monotonic() >= end:
+            raise TimeoutError
+
     documents = []
     try:
         for node in reversed(ancestors):
@@ -84,10 +88,10 @@ def top_baseline(
             if node.get_role_name().replace("-", " ").casefold() == "document web":
                 documents.append(node)
     except Exception:
-        return result
+        return
 
-    # Sample the tail first so broad surviving windows cannot starve a trailing popup.
-    for item, (top, *_) in reversed(list(zip(result, observations, strict=True))):
+    for item in reversed(items):
+        top = tops[item["ordinal"]]
         try:
             check()
             complete = True
@@ -114,7 +118,6 @@ def top_baseline(
             item["truncated"] = not complete or not 0 <= count <= 32
         except Exception:
             continue
-    return result
 
 
 def capture(request: dict[str, Any], scan: Any = None) -> dict[str, Any]:
@@ -175,8 +178,6 @@ def _collect(
         "focus": [],
         "nodes": [],
     }
-    if removed and prior and prior.top_state:
-        data["vanished"] = [prior.top_state[i] for i in removed[:24]]
     current = window_baseline(windows, target, pids)
     changes = []
     for i, (key, flags) in enumerate(current.items()):
@@ -391,6 +392,10 @@ def _collect(
                         data["truncated"] = True
         except Exception:
             data["truncated"] = True
+    if removed and prior and prior.top_state and scan and scan.post_detail == "popup_unlinked":
+        items = [deepcopy(prior.top_state[i]) for i in removed[:24]]
+        sample_vanished(items, old, prior.ancestors, end)
+        data["vanished"] = items
     while len(json.dumps(data)) > MAX_BYTES and data["nodes"]:
         data["truncated"] = True
         del data["nodes"][-8:]
