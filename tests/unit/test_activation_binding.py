@@ -1364,3 +1364,93 @@ def test_post_v_editor_veto_survives_until_final_readback(chrome, monkeypatch):
     assert reply["dispatch"] == "uncertain"
     assert reply["subreason"] == "final_focus"
     assert reply["post_focus_detail"] == "popup_unlinked"
+
+
+@pytest.mark.parametrize("change", ["add", "remove"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "alert",
+        "live",
+        "native",
+        "focused",
+        "modal",
+        "late_control",
+        "mismatch",
+        "foreign",
+        "button",
+        "focusable",
+        "mapped",
+        "editable",
+        "duplicate",
+    ],
+)
+def test_page_announcement(chrome, monkeypatch, change, case):
+    field = chrome.field
+    field.states.append("editable")
+    field.text = "ab"
+    document = Node("", "document web", children=[field], parent=chrome.frame)
+    chrome.frame.children[0] = document
+    leaf = Node("", "button" if case == "button" else "static")
+    if case in {"focusable", "editable", "focused"}:
+        leaf.states.append(case)
+    top = Node(
+        "",
+        "section" if case == "live" else "alert",
+        RECT if case == "mapped" else (0, 0, 562, 122),
+        children=[leaf],
+        parent=chrome.app,
+    )
+    if case == "modal":
+        top.states.append("modal")
+    attrs = {"live": "polite"} if case == "live" else {"xml-roles": "alert"}
+    monkeypatch.setattr(top, "get_attributes", lambda: attrs, raising=False)
+    foreign = Node("", "document web", parent=chrome.peer)
+    relation = SimpleNamespace(
+        get_relation_type=lambda: SimpleNamespace(value_nick="node-child-of"),
+        get_n_targets=lambda: 1,
+        get_target=lambda _: foreign if case == "foreign" else document,
+    )
+    if case != "native":
+        monkeypatch.setattr(top, "get_relation_set", lambda: [relation], raising=False)
+    copies = [top] * (2 if case == "duplicate" else 1)
+    if change == "remove":
+        chrome.app.children.extend(copies)
+    chrome.activate()
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+
+    def disturb(_view):
+        field.text = "abc" if case == "mismatch" else "axb"
+        if change == "add":
+            chrome.app.children.extend(copies)
+        else:
+            del chrome.app.children[-len(copies) :]
+
+    if case == "late_control":
+        presses = 0
+
+        def on_press():
+            nonlocal presses
+            presses += 1
+            if presses == 2:
+                field.text = "axb"
+                if change == "add":
+                    chrome.app.children.append(top)
+                else:
+                    leaf.states.append("focusable")
+
+        def release(_view):
+            if change == "remove":
+                chrome.app.children.remove(top)
+            else:
+                leaf.states.append("focusable")
+
+        reply, keys = run_paste(chrome, monkeypatch, "release", release, on_press=on_press)
+        assert reply["subreason"] == ("final_focus" if change == "remove" else "post_focus")
+    else:
+        reply, keys = run_paste(chrome, monkeypatch, "v", disturb)
+    assert reply["dispatch"] != "confirmed"
+    if case in {"alert", "live"}:
+        assert len(keys) == 4
+        assert reply["post_focus_detail"] == "popup_unlinked"

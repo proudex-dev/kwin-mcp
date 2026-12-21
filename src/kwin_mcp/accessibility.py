@@ -248,6 +248,7 @@ class _PasteBaseline:
     tops: list[Any]
     removable: list[Any]
     browser_ui: bool
+    top_state: list[dict]
     window_state: dict
     windows: set[tuple[int, str]]
     popups: set[tuple[int, str]]
@@ -357,6 +358,7 @@ class _WalkLimits:
     post_view: tuple[list[Any], list[KWinWindow], frozenset[int]] | None = None
     post_focus: list[tuple[Any, Any, list[str], list[Any]]] = field(default_factory=list)
     field_focus_proxy: Any | None = None
+    app_top_count: int = 0
     arm_paste: bool = False
     paste_guard: Callable[[float, str], bool] | None = None
     removable: list[Any] = field(default_factory=list)
@@ -1962,6 +1964,7 @@ def _check_paste_toplevels(
     limits: _WalkLimits,
     *,
     held: bool = False,
+    observations: list | None = None,
 ) -> tuple[KWinWindow | None, Any | None]:
     """Check native overlays and identify any post-transfer completion."""
     limits.removable.clear()
@@ -2029,6 +2032,8 @@ def _check_paste_toplevels(
             if rect is not None
             else (None, "", None)
         )
+        if observations is not None and len(observations) < 256:
+            observations.append((role, states, window is not None))
         wrapped = (
             field_node is not None
             and top != frame
@@ -2229,6 +2234,7 @@ def _bind_paste_focus(
         depth += adjustment
         limits.post_detail = "field_ancestry"
 
+    top_state: list[dict] = []
     verify_frame = mapping.verify_frame
     if limits.arm_paste:
         counts = [top.get_child_count() for top in children]
@@ -2262,8 +2268,9 @@ def _bind_paste_focus(
                     return False
                 if any("focused" in _fresh_states(peer) for peer in limits.idle_editors):
                     return False
+            observations = [] if budget.arm_paste and not held else None
             mapping.completion, extra = _check_paste_toplevels(
-                current, frame, after, pids, target, budget, held=held
+                current, frame, after, pids, target, budget, held=held, observations=observations
             )
             if not _valid_top_change(
                 children,
@@ -2280,6 +2287,8 @@ def _bind_paste_focus(
             if verify_frame is not None and not verify_frame(current):
                 return False
             ancestors.reverse()
+            if observations is not None:
+                top_state[:] = post_snapshot.top_baseline(observations, budget.app_top_count)
             if held:
                 _REFS.paste_baseline = _PasteBaseline(
                     field_node,
@@ -2290,6 +2299,7 @@ def _bind_paste_focus(
                     and all(
                         _normalized_role(a.get_role_name()) != "document web" for a in ancestors
                     ),
+                    top_state,
                     post_snapshot.window_baseline(after, target, pids),
                     {(w["pid"], w["id"]) for w in after if w["pid"] in pids and not w["deleted"]},
                     {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
@@ -2483,6 +2493,8 @@ def _toplevels(
             raise ActivationRefusedError("walk_truncated")
         listed.append(app.get_child_at_index(j))
     toplevels = [child for child in listed if child is None or not _is_alias(child, app, listed)]
+    if limits is not None and limits.arm_paste:
+        limits.app_top_count = len(toplevels)
     return toplevels + _POPUPS.extra(app, toplevels)
 
 
@@ -2993,6 +3005,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 )
             )
         ):
+            if ref is None and diagnostics.scan is not None:
+                diagnostics.scan.post_detail = diagnostics.reason
             result["post_structure"] = post_snapshot.capture(request, diagnostics.scan)
         elif request.get("retain_scan") and diagnostics.scan is not None and ref is not None:
             _REFS.paste_scan = (request["window_id"], ref, diagnostics.scan)

@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import time
 from collections import deque
+from copy import deepcopy
 from itertools import islice
 from typing import Any
 
-from kwin_mcp.paste_structure import MAX_BYTES, RELATIONS, ROLES, validated
+from kwin_mcp.paste_structure import MAX_BYTES, RELATIONS, ROLES, STATES, validated
 
 
 def number(value: int) -> int:
@@ -35,6 +36,88 @@ def window_baseline(windows: list[Any], target: str, pids: frozenset[int]) -> di
         for w in windows[:256]
         if not w["deleted"]
     }
+
+
+_CHILD_KIND = {
+    "button": "button",
+    "push button": "button",
+    "entry": "text",
+    "text": "text",
+    "label": "text",
+    "static": "text",
+    "password text": "text",
+    "document web": "document",
+    "list": "list",
+    "listbox": "list",
+    "list box": "list",
+    "list item": "list",
+}
+
+
+def top_baseline(observations: list, app_count: int) -> list[dict]:
+    """Use only values already read by the guard. Even one extra call can delay V."""
+    result: list[dict[str, Any]] = []
+    for i, (role, states, matched) in enumerate(observations):
+        result.append(
+            dict(
+                ordinal=i,
+                role=role if role in ROLES else "other",
+                states=sorted(STATES.intersection(states)),
+                matched=matched,
+                source="app" if i < app_count else "tracker",
+                child_kinds=dict(button=0, text=0, list=0, document=0, other=0),
+                target_document=False,
+                truncated=True,
+            )
+        )
+    return result
+
+
+def sample_vanished(items: list[dict], tops: list, ancestors: list, deadline: float) -> None:
+    """After refusal, supplement cached facts only where proxies still respond."""
+    end = min(deadline, time.monotonic() + 0.1)
+
+    def check() -> None:
+        if time.monotonic() >= end:
+            raise TimeoutError
+
+    documents = []
+    try:
+        for node in reversed(ancestors):
+            check()
+            if node.get_role_name().replace("-", " ").casefold() == "document web":
+                documents.append(node)
+    except Exception:
+        return
+
+    for item in reversed(items):
+        top = tops[item["ordinal"]]
+        try:
+            check()
+            complete = True
+            if documents:
+                for index, rel in enumerate(
+                    islice(getattr(top, "get_relation_set", lambda: [])(), 9)
+                ):
+                    check()
+                    if index == 8:
+                        complete = False
+                        break
+                    count = rel.get_n_targets()
+                    complete &= count <= 8
+                    for j in range(min(count, 8)):
+                        check()
+                        if rel.get_target(j) in documents:
+                            item["target_document"] = True
+            check()
+            count = top.get_child_count()
+            for j in range(min(count, 32)):
+                check()
+                role = top.get_child_at_index(j).get_role_name().casefold().replace("-", " ")
+                item["child_kinds"][_CHILD_KIND.get(role, "other")] += 1
+            item["truncated"] = not complete or not 0 <= count <= 32
+        except Exception:
+            continue
 
 
 def capture(request: dict[str, Any], scan: Any = None) -> dict[str, Any]:
@@ -309,6 +392,10 @@ def _collect(
                         data["truncated"] = True
         except Exception:
             data["truncated"] = True
+    if removed and prior and prior.top_state and scan and scan.post_detail == "popup_unlinked":
+        items = [deepcopy(prior.top_state[i]) for i in removed[:24]]
+        sample_vanished(items, old, prior.ancestors, end)
+        data["vanished"] = items
     while len(json.dumps(data)) > MAX_BYTES and data["nodes"]:
         data["truncated"] = True
         del data["nodes"][-8:]
