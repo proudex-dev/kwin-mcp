@@ -8,7 +8,7 @@ from collections import deque
 from itertools import islice
 from typing import Any
 
-from kwin_mcp.paste_structure import MAX_BYTES, RELATIONS, ROLES, validated
+from kwin_mcp.paste_structure import MAX_BYTES, RELATIONS, ROLES, STATES, validated
 
 
 def number(value: int) -> int:
@@ -35,6 +35,86 @@ def window_baseline(windows: list[Any], target: str, pids: frozenset[int]) -> di
         for w in windows[:256]
         if not w["deleted"]
     }
+
+
+_CHILD_KIND = {
+    "button": "button",
+    "push button": "button",
+    "entry": "text",
+    "text": "text",
+    "label": "text",
+    "static": "text",
+    "password text": "text",
+    "document web": "document",
+    "list": "list",
+    "listbox": "list",
+    "list box": "list",
+    "list item": "list",
+}
+
+
+def top_baseline(
+    observations: list, ancestors: list, app_count: int, deadline: float
+) -> list[dict]:
+    """Sample direct children and document links only in the full pre-Ctrl scan."""
+    end = min(deadline - 0.05, time.monotonic() + 0.1)
+
+    def check() -> None:
+        if time.monotonic() >= end:
+            raise TimeoutError
+
+    result: list[dict[str, Any]] = []
+    for i, (_, role, states, matched) in enumerate(observations):
+        result.append(
+            dict(
+                ordinal=i,
+                role=role if role in ROLES else "other",
+                states=sorted(STATES.intersection(states)),
+                matched=matched,
+                source="app" if i < app_count else "tracker",
+                child_kinds=dict(button=0, text=0, list=0, document=0, other=0),
+                target_document=False,
+                truncated=True,
+            )
+        )
+    documents = []
+    try:
+        for node in reversed(ancestors):
+            check()
+            if node.get_role_name().replace("-", " ").casefold() == "document web":
+                documents.append(node)
+    except Exception:
+        return result
+
+    # Sample the tail first so broad surviving windows cannot starve a trailing popup.
+    for item, (top, *_) in reversed(list(zip(result, observations, strict=True))):
+        try:
+            check()
+            complete = True
+            if documents:
+                for index, rel in enumerate(
+                    islice(getattr(top, "get_relation_set", lambda: [])(), 9)
+                ):
+                    check()
+                    if index == 8:
+                        complete = False
+                        break
+                    count = rel.get_n_targets()
+                    complete &= count <= 8
+                    for j in range(min(count, 8)):
+                        check()
+                        if rel.get_target(j) in documents:
+                            item["target_document"] = True
+            check()
+            count = top.get_child_count()
+            for j in range(min(count, 32)):
+                check()
+                role = top.get_child_at_index(j).get_role_name().casefold().replace("-", " ")
+                item["child_kinds"][_CHILD_KIND.get(role, "other")] += 1
+            item["truncated"] = not complete or not 0 <= count <= 32
+        except Exception:
+            continue
+    return result
 
 
 def capture(request: dict[str, Any], scan: Any = None) -> dict[str, Any]:
@@ -95,6 +175,8 @@ def _collect(
         "focus": [],
         "nodes": [],
     }
+    if removed and prior and prior.top_state:
+        data["vanished"] = [prior.top_state[i] for i in removed[:24]]
     current = window_baseline(windows, target, pids)
     changes = []
     for i, (key, flags) in enumerate(current.items()):

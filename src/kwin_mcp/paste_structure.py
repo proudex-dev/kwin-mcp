@@ -105,6 +105,44 @@ _WINDOW = {
     "active": bool,
     "normal": bool,
 }
+STATES = frozenset(
+    [
+        "active",
+        "showing",
+        "visible",
+        "focused",
+        "focusable",
+        "editable",
+        "enabled",
+        "sensitive",
+        "modal",
+        "selected",
+        "selectable",
+        "expanded",
+        "expandable",
+        "transient",
+        "has-popup",
+        "supports-autocompletion",
+        "busy",
+        "read-only",
+        "manages-descendants",
+        "multi-line",
+        "single-line",
+        "selectable-text",
+        "checked",
+        "checkable",
+    ]
+)
+_VANISHED = {
+    "ordinal": int,
+    "role": ROLES,
+    "states": (len(STATES), STATES),
+    "source": frozenset({"app", "tracker"}),
+    "matched": bool,
+    "target_document": bool,
+    "child_kinds": {"button": int, "text": int, "list": int, "document": int, "other": int},
+    "truncated": bool,
+}
 _SCHEMA = {
     "truncated": bool,
     "reordered": bool,
@@ -154,7 +192,10 @@ def _valid(value: Any, rule: Any) -> bool:
 def validated(value: Any) -> dict[str, Any] | None:
     if type(value) is dict and value.keys() == {"unavailable"} and value["unavailable"] is True:
         return {"unavailable": True}
-    if _valid(value, _SCHEMA) and len(json.dumps(value)) <= MAX_BYTES:
+    schema = _SCHEMA
+    if type(value) is dict and "vanished" in value:
+        schema = {**_SCHEMA, "vanished": (24, _VANISHED)}
+    if _valid(value, schema) and len(json.dumps(value)) <= MAX_BYTES:
         return value
     return None
 

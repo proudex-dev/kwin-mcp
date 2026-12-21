@@ -184,3 +184,96 @@ def test_success_control_and_wide_focus_path(chrome, monkeypatch, mode):  # noqa
         else:
             entry = nodes[entry["parent"] - 1]
             assert entry["role"] == "panel" and entry["children"] == 1
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_vanished_top(chrome, monkeypatch, tracked):  # noqa: F811
+    from kwin_mcp import paste_structure
+
+    field = chrome.field
+    field.states.append("editable")
+    field.text = "ab"
+    document = Node(HOSTILE, "document web", children=[field], parent=chrome.frame)
+    chrome.frame.children[0] = document
+    children = chrome.app.children
+    children.insert(0, Node(HOSTILE, "alert", (0, 0, 562, 122), parent=chrome.app))
+    while len(children) < 18:
+        children.append(Node(HOSTILE, "frame", parent=chrome.app))
+    top = Node(
+        HOSTILE,
+        HOSTILE if tracked else "alert",
+        (0, 0, 123, 45),
+        [Node(HOSTILE, "button"), Node(HOSTILE, HOSTILE, text=HOSTILE)],
+        states=["showing", HOSTILE],
+        parent=chrome.app,
+    )
+    relate(top, "node-child-of", document)
+    extras = []
+    monkeypatch.setattr(ax._POPUPS, "extra", lambda *_: extras)
+    source = extras if tracked else children
+    source.append(top)
+    chrome.activate()
+    monkeypatch.setattr(ax.Atspi.Text, "get_n_selections", lambda _: 0, raising=False)
+    monkeypatch.setattr(ax.Atspi.Text, "get_caret_offset", lambda _: 1, raising=False)
+
+    phases = []
+    sample = ax.post_snapshot.top_baseline
+
+    def observe(*args):
+        phases.append("sample")
+        return sample(*args)
+
+    monkeypatch.setattr(ax.post_snapshot, "top_baseline", observe)
+
+    def disturb(_view):
+        field.text = "axb"
+        source.pop()
+        top.children.clear()
+        top.role = "dialog"
+
+    reply, keys = run_paste(
+        chrome, monkeypatch, "v", disturb, on_press=lambda: phases.append("key")
+    )
+    assert phases == ["sample", "key", "key"]
+    assert len(keys) == 4 and reply["dispatch"] == "uncertain"
+    assert reply["post_focus_detail"] == "popup_unlinked"
+    data = reply["post_structure"]
+    assert data["removed"] == [18] and len(data["tops"]) == 18
+    assert "private-marker" not in json.dumps(data)
+    assert data["vanished"] == [
+        dict(
+            ordinal=18,
+            role="other" if tracked else "alert",
+            states=["showing"],
+            source="tracker" if tracked else "app",
+            matched=False,
+            target_document=True,
+            child_kinds=dict(button=1, other=1, text=0, list=0, document=0),
+            truncated=False,
+        )
+    ]
+    for key, value in (
+        ("states", [HOSTILE]),
+        ("role", HOSTILE),
+        ("name", HOSTILE),
+        ("source", HOSTILE),
+    ):
+        assert (
+            paste_structure.validated(dict(data, vanished=[{**data["vanished"][0], key: value}]))
+            is None
+        )
+
+
+def test_bounded_baseline_keeps_only_structural_facts():
+    import time
+
+    from kwin_mcp import post_snapshot
+
+    top = Node(HOSTILE, "frame", children=[Node(HOSTILE, "label") for _ in range(33)])
+    observations = [(top, "frame", ["active", HOSTILE], True)]
+    (item,) = post_snapshot.top_baseline(observations, [], 1, time.monotonic() + 1)
+    assert item["truncated"] and item["child_kinds"]["text"] == 32
+    assert item["matched"] and not item["target_document"]
+    assert item["states"] == ["active"] and "private-marker" not in json.dumps(item)
+    (expired,) = post_snapshot.top_baseline(observations, [], 1, 0)
+    assert expired["truncated"] and expired["child_kinds"]["text"] == 0
