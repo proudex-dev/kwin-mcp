@@ -248,6 +248,7 @@ class _PasteBaseline:
     tops: list[Any]
     removable: list[Any]
     browser_ui: bool
+    announcements: list[Any]
     window_state: dict
     windows: set[tuple[int, str]]
     popups: set[tuple[int, str]]
@@ -361,6 +362,7 @@ class _WalkLimits:
     paste_guard: Callable[[float, str], bool] | None = None
     removable: list[Any] = field(default_factory=list)
     editable_tops: list[Any] = field(default_factory=list)
+    announcements: list[tuple[Any, Any]] = field(default_factory=list)
     idle_editors: list[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1939,12 +1941,74 @@ def _completion_list(top: Any, field_node: Any, limits: _WalkLimits) -> bool:
     return False
 
 
+def _announcement_document(top: Any, role: str, states: list[str]) -> Any | None:
+    """Require explicit web semantics and a logical parent, never size or app alone."""
+    unsafe = {"active", "focused", "focusable", "editable", "modal", "selectable", "has-popup"}
+    if unsafe.intersection(states):
+        return None
+    attrs = getattr(top, "get_attributes", dict)()
+    if not (
+        (role == "alert" and attrs.get("xml-roles") == "alert")
+        or (
+            role in {"alert", "section", "status bar"}
+            and attrs.get("live") in {"polite", "assertive"}
+        )
+    ):
+        return None
+    links = getattr(top, "get_relation_set", list)()
+    if len(links) != 1:
+        return None
+    link = links[0]
+    if link.get_relation_type().value_nick != "node-child-of" or link.get_n_targets() != 1:
+        return None
+    document = link.get_target(0)
+    if document is None or _normalized_role(document.get_role_name()) != "document web":
+        return None
+    # Only a leaf or one static text child. No general subtree walk under Ctrl.
+    count = top.get_child_count()
+    if count == 1:
+        child = top.get_child_at_index(0)
+        if (
+            child is None
+            or child.get_parent() != top
+            or child.get_role_name() != "static"
+            or child.get_child_count() != 0
+            or unsafe.intersection(_fresh_states(child))
+        ):
+            return None
+    elif count != 0:
+        return None
+    return document
+
+
 def _valid_top_change(
-    before: list[Any], after: list[Any], removable: list[Any], extra: Any, field_node: Any
+    before: list[Any],
+    after: list[Any],
+    removable: list[Any],
+    extra: Any,
+    field_node: Any,
+    prior: list[Any],
+    current: list[tuple[Any, Any]],
 ) -> bool:
-    """Survivors retain identity, multiplicity and order. Permit one proven addition."""
+    """Survivors retain identity, multiplicity and order. Permit one proven change."""
     if before == after:
         return True
+    baseline = _REFS.paste_baseline
+    if (
+        baseline
+        and baseline.node == field_node
+        and extra is None
+        and abs(len(before) - len(after)) == 1
+    ):
+        if any(before.count(t) == 1 and [x for x in before if x != t] == after for t in prior):
+            return True
+        if any(
+            doc in baseline.ancestors
+            and after.count(t) == 1
+            and [x for x in after if x != t] == before
+            for t, doc in current
+        ):
+            return True
     survivors = [top for top in before if top not in removable or top in after]
     if len(survivors) != len(before) and not _browser_field(field_node):
         return False
@@ -1965,6 +2029,7 @@ def _check_paste_toplevels(
 ) -> tuple[KWinWindow | None, Any | None]:
     """Check native overlays and identify any post-transfer completion."""
     limits.removable.clear()
+    limits.announcements.clear()
     deadline = limits.deadline
     live = [w for w in windows if w["pid"] in pids and not w["deleted"]]
 
@@ -2109,6 +2174,16 @@ def _check_paste_toplevels(
             # The held check inherits every editable veto from the full scans.
             if top not in limits.editable_tops and unclaimed:
                 limits.removable.append(top)
+                if (
+                    (held or limits.arm_paste or field_node is not None)
+                    and role in {"alert", "section", "status bar"}
+                    and rect is not None
+                    and min(rect[2:]) > 0
+                    and top.get_parent() == frame.get_parent()
+                    and _chromium(frame.get_parent())
+                    and (doc := _announcement_document(top, role, states)) is not None
+                ):
+                    limits.announcements.append((top, doc))
             continue
         if top == frame:
             raise ActivationRefusedError("activation_conflict")
@@ -2142,13 +2217,34 @@ def _check_paste_toplevels(
                 removable=[top for top in baseline.removable if top not in limits.editable_tops],
             )
             _REFS.paste_baseline = baseline
+        # Once an announcement gains controls it may no longer disappear.
+        if baseline.announcements:
+            baseline = replace(
+                baseline,
+                announcements=[
+                    t
+                    for t in baseline.announcements
+                    if t not in children
+                    or any(
+                        t == node and doc in baseline.ancestors
+                        for node, doc in limits.announcements
+                    )
+                ],
+            )
+            _REFS.paste_baseline = baseline
         expected = baseline.windows
         if dropdown is not None:
             expected = expected | {(dropdown["pid"], dropdown["id"])}
         if {(w["pid"], w["id"]) for w in live} != expected:
             raise ActivationRefusedError("frame_changed")
         if not _valid_top_change(
-            baseline.tops, children, baseline.removable, completion_top, field_node
+            baseline.tops,
+            children,
+            baseline.removable,
+            completion_top,
+            field_node,
+            baseline.announcements,
+            limits.announcements,
         ):
             raise ActivationRefusedError("popup_unlinked")
     if dropdown is not None or completion_top is not None:
@@ -2203,6 +2299,7 @@ def _bind_paste_focus(
     target = window["id"]
     _check_paste_toplevels(children, frame, kwin, pids, target, limits)
     idle_tops = list(limits.removable)
+    announcements = list(limits.announcements)
     qt = (getattr(app, "get_toolkit_name", lambda: "")() or "").casefold() == "qt"
     chromium = _chromium(app)
     candidates = mapping.evidence.candidates if mapping.evidence else (frame,)
@@ -2271,6 +2368,12 @@ def _bind_paste_focus(
                 idle_tops if budget.post_paste_field is not None else [],
                 extra,
                 field_node,
+                [
+                    t
+                    for t, doc in announcements
+                    if doc in ancestors and budget.post_paste_field is not None
+                ],
+                budget.announcements if budget.post_paste_field is not None else [],
             ):
                 return False
             # Ordinary mappings have no separate frame verifier. Even a
@@ -2290,6 +2393,11 @@ def _bind_paste_focus(
                     and all(
                         _normalized_role(a.get_role_name()) != "document web" for a in ancestors
                     ),
+                    [
+                        t
+                        for t, doc in announcements
+                        if doc in ancestors and (t, doc) in budget.announcements
+                    ],
                     post_snapshot.window_baseline(after, target, pids),
                     {(w["pid"], w["id"]) for w in after if w["pid"] in pids and not w["deleted"]},
                     {(w["pid"], w["id"]) for w in after if w["popup"] and not w["deleted"]},
