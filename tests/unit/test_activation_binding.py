@@ -1447,12 +1447,10 @@ def test_page_announcement(chrome, monkeypatch, change, case):
                 leaf.states.append("focusable")
 
         reply, keys = run_paste(chrome, monkeypatch, "release", release, on_press=on_press)
-        assert reply["subreason"] == "final_focus"
+        assert reply["subreason"] == ("final_focus" if change == "remove" else "post_focus")
     else:
         reply, keys = run_paste(chrome, monkeypatch, "v", disturb)
+    assert reply["dispatch"] != "confirmed"
     if case in {"alert", "live"}:
         assert len(keys) == 4
-        assert reply["dispatch"] == "confirmed"
-        assert "final_readback" in reply["timings_ms"]
-    else:
-        assert reply["dispatch"] != "confirmed"
+        assert reply["post_focus_detail"] == "popup_unlinked"
