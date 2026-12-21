@@ -8,6 +8,8 @@ import sys
 
 from kwin_mcp import geometry
 
+PROTOCOL_VERSION = 1
+
 _COMMAND = [sys.executable, "-I", "-m", "kwin_mcp._window_observer"]
 
 

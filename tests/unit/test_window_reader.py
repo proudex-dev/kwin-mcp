@@ -18,6 +18,7 @@ from kwin_mcp import window_reader as reader
 
 
 def test_session_gate_and_protocol(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert type(reader.PROTOCOL_VERSION) is int and reader.PROTOCOL_VERSION == 1
     engine = observer._Observer()
     calls = []
 

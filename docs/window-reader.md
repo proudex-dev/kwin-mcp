@@ -1,4 +1,9 @@
-# Read-only window stream (kwin-mcp 1.0.0+proudex.1)
+# Read-only window stream (protocol v1)
+
+`kwin_mcp.window_reader.PROTOCOL_VERSION` is the integer 1. Check it before
+calling `serve()` with inherited stdin and stdout. Keep this value across
+compatible package releases and change it for breaking protocol changes.
+The original unmarked `1.0.0+proudex.1` build also implements v1.
 
 Launch a dedicated process with the installed interpreter and
 `-I -m kwin_mcp.window_reader`. The caller supplies the live session environment.
