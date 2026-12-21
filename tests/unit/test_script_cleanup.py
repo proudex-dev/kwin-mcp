@@ -71,6 +71,7 @@ def test_script_cleanup(monkeypatch, tmp_path, fault, caplog):
     else:
         with pytest.raises((TimeoutError, RuntimeError)):
             geometry.run_kwin_script("fixture", 0.125)
+    assert ("possible_leftovers=1" in caplog.text) is (fault == "both")
     remove.assert_called_once()
     assert fallback.call_count == int(fault in {"unload", "read_unload", "both"})
     if fault != "setup":

@@ -763,6 +763,8 @@ class AutomationEngine:
         guard = op in ("paste_guard", "paste_structure")
         with contextlib.ExitStack() as stack:
             if not self._atspi_lock.acquire(blocking=not (prepare or guard)):
+                if op == "paste_guard":
+                    return {"ok": True, "result": False, "reason": "atspi_busy"}
                 return {"ok": True, "result": False}
             stack.callback(self._atspi_lock.release)
             if guard:
@@ -2378,7 +2380,12 @@ class AutomationEngine:
             if self._atspi_result(reply) is True:
                 return None
             detail = reply.get("reason")
-            if detail in ("deadline_expired", "window_query_failed", "window_not_focused"):
+            if detail in (
+                "deadline_expired",
+                "window_query_failed",
+                "window_not_focused",
+                "atspi_busy",
+            ):
                 return detail
         except (TimeoutError, _AtspiTimeoutError):
             return "deadline_expired"

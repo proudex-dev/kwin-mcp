@@ -690,7 +690,9 @@ def run_kwin_script(
                 try:
                     _unload_orphan(address, script_path)
                 except Exception:
-                    logging.getLogger(__name__).warning("KWin script fallback unload failed")
+                    logging.getLogger(__name__).warning(
+                        "KWin script fallback unload failed (possible_leftovers=1)"
+                    )
                 if not completed_read:
                     raise
 
