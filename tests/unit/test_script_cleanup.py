@@ -124,3 +124,31 @@ def test_worker_death_cleanup_without_another_request(monkeypatch):
     assert not watcher.is_alive()
     unload.assert_called_once_with("fixture", path)
     assert not path.parent.parent.exists()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_public_script_owns_worker(monkeypatch, timeout):
+    from kwin_mcp import scripts
+
+    unload = Mock()
+    monkeypatch.setattr(geometry, "_unload_orphan", unload)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "fixture")
+    paths = []
+
+    def run(command, **kwargs):
+        paths.append(orphan(kwargs["env"]))
+        assert kwargs["input"] == "fixture source"
+        assert kwargs["timeout"] == 4
+        assert kwargs["check"]
+        if timeout:
+            raise subprocess.TimeoutExpired(command, 4)
+        return subprocess.CompletedProcess(command, 0, '"receipt"')
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if timeout:
+        with pytest.raises(subprocess.TimeoutExpired):
+            scripts.run_script("fixture source", timeout=4)
+    else:
+        assert scripts.run_script("fixture source", timeout=4) == '"receipt"'
+    unload.assert_called_once_with("fixture", paths[0])
+    assert not paths[0].parent.parent.exists()
