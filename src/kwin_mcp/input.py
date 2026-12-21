@@ -2055,6 +2055,8 @@ class InputBackend:
                 with key_fence():
                     if time.monotonic() >= deadline:
                         return trace.uncertain(stage)
+            except SupersededError:
+                return trace.uncertain("input_superseded" if stage == "deadline" else stage)
             except Exception:
                 return trace.uncertain(stage)
             return trace.finish({"dispatch": "confirmed"})

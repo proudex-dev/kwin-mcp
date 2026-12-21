@@ -154,6 +154,18 @@ On refusal, inspect the structured `reason` and the server log. The gateway
 can retain `paste_refused_before_key` and expose this code as `subreason` in
 both its receipt and audit. Codes contain no window titles or pasted data.
 
+- `atspi_busy` means the final guard could not acquire the worker lock.
+- After V, `input_superseded` means the final fence rejected the old transaction.
+  `deadline` covers expiry after dispatch. Both leave the outcome uncertain.
+- For `key_release`, check `backend_dispatch`: `unknown` means cleanup failed
+  before the V attempt, and `uncertain` means V was attempted.
+- `ctrl_to_v` measures through the V attempt, including the held guard.
+  It is absent on a refusal before V. It does not measure modifier release time.
+
+If both KWin script unload attempts raise, the warning includes
+`possible_leftovers=1` for that request. The count describes a possible
+leftover script because a failed reply can leave its unload state unknown.
+
 - `activation_switch_required` means a matching peer was active in KWin or
   a matching frame still reported active state or input focus during preparation.
   Switch to a distinct window, let focus settle, then focus the target via

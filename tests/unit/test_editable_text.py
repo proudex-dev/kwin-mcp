@@ -545,6 +545,7 @@ def test_invalid_deadlines_fail_before_paste_io(end):
         "release",
         "final_focus",
         "deadline",
+        "input_superseded",
         "expected_missing",
         "observed_missing",
         "digest_mismatch",
@@ -562,6 +563,15 @@ def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
     keys = []
     reads = []
     written = False
+
+    original_fence = inputs.key_fence
+
+    def fence():
+        if fault == "input_superseded" and len(reads) == 4:
+            raise inputs.SupersededError("private fixture")
+        return original_fence()
+
+    monkeypatch.setattr(inputs, "key_fence", fence)
 
     def emit(device, code, state):
         nonlocal written
@@ -656,6 +666,7 @@ def test_paste_diagnostics_and_single_attempt(monkeypatch, fault):
         None,
         "observed_missing",
         "deadline",
+        "input_superseded",
         "expected_missing",
         "digest_mismatch",
         "final_focus",
